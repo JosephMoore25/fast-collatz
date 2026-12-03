@@ -73,6 +73,9 @@ Other nodes join with `run --join`. Under Slurm,
 `CONFIG=my.ini sbatch --nodes=4 tools/hero_slurm.sh` does this on every node
 and stops cleanly before the time limit. Ctrl-C finishes the units in hand and
 stops; `ctl drain` does the same for every node.
+Each node prints the run's progress and ETA every minute (`--set node.report=SECONDS`),
+and `run` ends with the session's wall time. Running `run` on a finished run
+directory only prints its result: give a new `run.dir` to start over.
 
 On an RTX 5070 Ti, `check` then `run` with `configs/local.ini` covers 2^56 in
 about 8 minutes.

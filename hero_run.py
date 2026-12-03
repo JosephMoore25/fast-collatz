@@ -76,7 +76,7 @@ def write_atomic(path, text):
 def fmt_duration(seconds):
     if seconds is None or not math.isfinite(seconds):
         return "--"
-    seconds = int(seconds)
+    seconds = int(round(seconds))
     d, rest = divmod(seconds, 86400)
     h, rest = divmod(rest, 3600)
     m, s = divmod(rest, 60)
@@ -631,7 +631,7 @@ class Coordinator:
         self.event("coordinator stopped; the journal holds %d/%d units" % (len(self.done), len(self.cases)))
 
 
-def status_line(s):
+def status_line(s, clock=True):
     rate = "2^%.2f/s" % s["rate_log2"] if s.get("rate_log2") is not None else "--/s"
     done = "2^%.2f" % s["done_log2"] if s.get("done_log2") is not None else "0"
     extra = ""
@@ -639,10 +639,10 @@ def status_line(s):
         extra += "  CONFLICTS %d" % s["conflicts"]
     if s.get("draining"):
         extra += "  draining"
-    return ("%s  %s  done %s/2^%.2f (%.4f%%)  units %d/%d (%d running)  %d GPUs  ETA %s%s"
-            % (time.strftime("%H:%M:%S", time.localtime(s["time"])), rate, done, s["domain_log2"],
-               100 * s["done_fraction"], s["units_done"], s["units"], s["inflight"], s["gpus"],
-               fmt_duration(s["eta_seconds"]), extra))
+    line = ("%s  done %s/2^%.2f (%.4f%%)  units %d/%d (%d running)  %d GPUs  ETA %s%s"
+            % (rate, done, s["domain_log2"], 100 * s["done_fraction"], s["units_done"], s["units"],
+               s["inflight"], s["gpus"], fmt_duration(s["eta_seconds"]), extra))
+    return "%s  %s" % (time.strftime("%H:%M:%S", time.localtime(s["time"])), line) if clock else line
 
 
 def cmd_serve(args):
@@ -1176,6 +1176,7 @@ class Agent:
 
         for w in workers:
             w.start()
+        t_start = time.time()
         last_t, last_p = time.time(), 0
         next_report = time.time() + args.report
         deadline = time.time() + 3600 * args.hours if args.hours else None
@@ -1195,6 +1196,10 @@ class Agent:
                     sum(w.is_alive() for w in workers), len(workers), d, sum(len(w.inflight) for w in workers))
                 if self.plan and rate > 0:
                     line += ", %s/s" % pow2(rate / self.plan["total_prefixes"] * 2 ** self.plan["domain_log2"])
+                # The whole run's progress, from the coordinator (all nodes), when it answers.
+                s = coordinator_status(args.run_dir, timeout=5) if args.run_dir else None
+                if s:
+                    line = "%s  elapsed %s | %s" % (status_line(s, clock=False), fmt_duration(now - t_start), line)
                 self.say(line)
         failed = [w.gpu for w in workers if w.failed]
         self.say("all GPU workers finished%s" % (" (failed: %s)" % ",".join(failed) if failed else ""))
@@ -1986,6 +1991,7 @@ def coordinator_ctl(run_dir, cmd):
 
 
 def cmd_run(args):
+    t_cmd = time.time()
     cfg = args.cfg
     if not args.run_dir:
         sys.exit("run needs RUN_DIR (or run.dir in the config)")
@@ -2039,12 +2045,16 @@ def cmd_run(args):
         binary = ensure_binary(spec, os.path.join(run_dir, "bin"))
     log(me, "coordinator up: %s" % status_line(status))
 
+    t_work = None
     if status["units_done"] < status["units"]:
         wargv = ["work", run_dir, "--binary", binary] + args.config_argv
         if args.hours is not None:
             wargv += ["--hours", str(args.hours)]
+        t_work = time.time()
         code = Agent(parse_args(wargv)).run()
+        t_work = time.time() - t_work
     else:
+        log(me, "nothing to run: %s already holds a finished run (give a new run.dir to start over)" % run_dir)
         code = 0
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
@@ -2076,6 +2086,10 @@ def cmd_run(args):
             code = code or e.code
     else:
         log(me, "%d/%d units done; run the same command again to continue" % (len(done), plan["units"]))
+    if t_work is not None:
+        wall = time.time() - t_cmd
+        log(me, "this session: %s wall (%.1f s), of which GPU work %s (%.1f s)"
+            % (fmt_duration(wall), wall, fmt_duration(t_work), t_work))
     sys.exit(code)
 
 
@@ -2166,7 +2180,7 @@ def build_parser():
     s.add_argument("--max-restarts", type=int, default=3, help="binary restarts per GPU before giving up")
     s.add_argument("--stall-timeout", type=float, default=1800, help="kill a binary with no progress this long")
     s.add_argument("--reconnect-timeout", type=float, default=3600)
-    s.add_argument("--report", type=float, default=300)
+    s.add_argument("--report", type=float, default=60, help="seconds between progress lines")
     s.add_argument("--log-dir")
     s.add_argument("--drain-on-term", action="store_true",
                    help="SIGTERM drains like SIGINT instead of stopping at once")
