@@ -426,13 +426,17 @@ int main() {
         std::vector<Task> tasks;
         PrecomputedData collector {};
         collector.tasks = &tasks;
+        // Split each case at least 8 levels below its own depth (up to 256 subtrees,
+        // fewer after sieving), and the whole range at depth 22. COLLATZ_SPLITDEPTH
+        // sets an absolute depth instead.
         env = std::getenv("COLLATZ_SPLITDEPTH");
-        collector.splitdepth = env ? u32(atoi(env)) : std::min<u32>(MAXBITSINITIAL, 22);
         for (const Task& c : cases) {
+            collector.splitdepth = env ? u32(atoi(env))
+                                       : std::min<u32>(MAXBITSINITIAL, std::max<u32>(22, c.sigfig + 8));
             search1(c.base, c.sigfig, c.threepower, PrefixValue(c.number),
                     c.doubleeven, c.numevens, &collector, d_flat, d_flatmod9sieve);
         }
-        fprintf(stderr, "Threads = %u. Tasks = %zu at depth %u.\n", nthreads, tasks.size(), collector.splitdepth);
+        fprintf(stderr, "Threads = %u. Tasks = %zu.\n", nthreads, tasks.size());
 
         std::vector<PrecomputedData> workers(nthreads);
         std::vector<u64> launches(nthreads, 0);

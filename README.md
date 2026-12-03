@@ -32,8 +32,9 @@ echo "3 2 2 9 1 0" | COLLATZ_THREADS=4 ./collatz_cudav7 > cutoffs.hex
 
 `COLLATZ_THREADS` (default 1) host threads each run the CPU tree search and
 feed the GPU through their own pinned buffers and streams. With more than one,
-the input cases are split into subtrees at depth `COLLATZ_SPLITDEPTH`
-(default 22), which the threads take from a shared queue. Per-case reports
+each input case is split into subtrees 8 levels below its own depth (at
+depth 22 for the whole range; `COLLATZ_SPLITDEPTH` sets an absolute depth),
+which the threads take from a shared queue. Per-case reports
 (`ARU_CASE_REPORT`) and 4-word records need one thread.
 
 ## Benchmarks (RTX 5070 Ti, N=45–52)
