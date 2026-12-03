@@ -1361,14 +1361,17 @@ u32 search2(u128 base, u32 threepower, u128 number, PrecomputedData* data, u32 b
 //    n + 1 <= 9 floor(s / 4), or if an odd run and then two even steps follow n within
 //    the next K steps and n <= 2 s.
 // For s >= 64 the three limits are ordered s - 1 < 2 s + 1 < 9 floor(s / 4), so taking
-// the largest one that applies is the same as testing each.
+// the largest one that applies is the same as testing each. With window pruning, the
+// next residue also certifies dips inside the upcoming jump (see build_jump_table).
 u32 search3(u128 base, u128 number, PrecomputedData* data) {
     u32 hash = 0;
     u128 n = number - 1;
     const u128 descent = base - 1;
     const bool merge = ARU_MERGE_EXITS && base >= 64;
+#if !ARU_WINDOW_SHIFT
     const u128 oee_limit = merge ? 2 * base + 1 : descent;
     const u128 j2_limit = merge ? 9 * (base >> 2) : descent;
+#endif
     u32 e = TABLES.jump[u32(n) & JUMP_MASK];
     while (true) {
         if (n >> JUMP_GUARD_BITS) {
@@ -1390,11 +1393,17 @@ u32 search3(u128 base, u128 number, PrecomputedData* data) {
         n = (n >> JUMP_K) * THREEPOWERSU32[jump_odd(e)] + jump_value(e);
         hash ^= (u32)(n + 1);
         const u32 next = TABLES.jump[u32(n) & JUMP_MASK];
+#if ARU_WINDOW_SHIFT
+        const u32 q = merge ? window_shift(e, next) : 0;
+        e = next;
+        if ((n >> q) < descent) return hash;
+#else
         u128 limit = descent;
         if (next & JUMP_OEE) limit = oee_limit;
         if (e & JUMP_J2) limit = j2_limit;
         e = next;
         if (n < limit) return hash;
+#endif
     }
 }
 #else

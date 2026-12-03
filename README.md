@@ -87,12 +87,19 @@ Rule options change the hash. The rest only change speed.
 | `ARU_PRUNED` | 0 | 1 turns on the pruned rules: K=13 jumps with merge exits, B=32 lookahead, and the mod-81 sieve. |
 | `ARU_LOOKAHEAD_BITS` | 32 pruned | B. Tables take 2^(B+1) bytes on the GPU and in host RAM. |
 | `ARU_JUMP_BITS` | 13 pruned | K, 8–15. K=15 needs the B200's shared memory. |
+| `ARU_WINDOW_SHIFT` | 0 | With jumps and merge exits, enable certified stage-3 pruning (1-7). Set `build.window_shift=7` in the launcher. |
 | `ARU_CUTOFF_BITS` | 100 | C, 97–123. Each bit halves the number of cutoff starts: about 10^12 at 2^72 with C=100, and about 10^5 with C=123. The configs use 123. |
 | `ARU_JUMP_NARROW` `ARU_SHARD_CARRY` `ARU_SHARD_SMEM_REG` `ARU_SHARD_UNROLL=4` | off | The fast kernel, about 1.3× faster. |
 | `ARU_GPU_EXPAND` | 0 | 10 moves the end of the tree search to the GPU, for hosts short of cores. It costs about 6% more GPU time. |
 
 `COLLATZ_THREADS` sets the number of host threads. An RTX 5070 Ti needs about
 4, and a B200 about 12.
+
+With `ARU_WINDOW_SHIFT=7`, CPU setup records how far every trajectory with the
+same low K bits is guaranteed to drop within its next jump. The GPU uses that
+bound to finish candidates early. The rule changes the checkpoint hash and can
+change which starts reach the cutoff. Use a fresh run directory and run
+`hero_run.py check` with the same settings.
 
 ## Reference hashes
 
@@ -122,6 +129,11 @@ On a B200, pruning halves the time from N=53 up. Below N=49, the pruned build's
 On an RTX 5070 Ti, the fast kernel adds 1.3× on top of pruning. N=52 takes
 38 s, against 446 s for the original program. Raw timings are in
 [`benchmark-data/`](benchmark-data/).
+
+With `ARU_WINDOW_SHIFT=7`, the same N=52 quick-start workload on an RTX 5070 Ti
+took 34.73 s versus 37.99 s with the flag off, including setup (medians of three runs,
+four host threads). The window-rule hash was `DE20DA40`. Both builds returned
+the same two cutoff starts.
 
 ## Checking correctness
 

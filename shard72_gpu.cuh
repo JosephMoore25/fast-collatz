@@ -214,7 +214,7 @@ __device__ __forceinline__ u32 slot_entry(u32 s) { return s; }
 // Step 3 with K-step jumps; search3 has the specification and does the same on the CPU.
 struct ShardLimits {
     ShardStart descent; // s - 1: stop when n < s - 1, i.e. n + 1 < s
-#if ARU_MERGE_EXITS
+#if ARU_MERGE_EXITS && !ARU_WINDOW_SHIFT
     ShardStart oee;     // 2 s + 1: n <= 2 s, i.e. (n - 1)/2 < s
     ShardStart j2;      // 9 floor(s / 4): n + 1 <= 9 floor(s / 4), i.e. 4(n + 1)/9 - 1 < s
 #endif
@@ -294,7 +294,7 @@ __device__ __forceinline__ ShardState seed_shard_state(ShardPrefix prefix, Shard
     st.n = seed_shard_trajectory(less, suffix, power);
     st.e = shard_jump_entry(jt, st.n.lo);
     st.limit.descent = make_shard_start(less, suffix);
-#if ARU_MERGE_EXITS
+#if ARU_MERGE_EXITS && !ARU_WINDOW_SHIFT
     static_assert(MAXBITSINITIAL >= 2 && MAXBITSINITIAL <= 62);
     if (suffix != 0 || !merge.small) {
         st.limit.oee = add_shifted<MAXBITSINITIAL + 1>(merge.oee, suffix);
@@ -339,6 +339,22 @@ __device__ __forceinline__ bool shard_less3(const ShardTrajectory& n, ShardStart
     return borrow != 0;
 }
 
+#if ARU_WINDOW_SHIFT
+// Compare the shifted trajectory with the original descent limit (start - 1).
+// For starts below 64 use the baseline descent check.
+template <bool narrow>
+__device__ __forceinline__ bool window_exit(const ShardTrajectory& n, ShardStart limit,
+                                            JumpSlot current, JumpSlot next) {
+    u32 q = window_shift(slot_entry(current), slot_entry(next));
+    if ((limit.hi | limit.mid) == 0 && limit.lo < 63) q = 0;
+    const ShardTrajectory shifted{__funnelshift_r(n.lo, n.mid, q), __funnelshift_r(n.mid, n.hi, q),
+                                 narrow ? n.hi >> q : __funnelshift_r(n.hi, n.top, q),
+                                 narrow ? 0u : n.top >> q};
+    if constexpr (narrow) return shard_less3(shifted, limit);
+    return shard_less(shifted, limit);
+}
+#endif
+
 // One round: a K-step jump, or two odd/even pairs (with the cutoff test) from
 // n >= 2^JUMP_GUARD_BITS. Then mix n + 1 into the hash and test for an exit.
 __device__ __forceinline__ bool shard_step(ShardState& st, const JumpSlot* jt, u32& hash, u32& cutoff) {
@@ -358,6 +374,12 @@ __device__ __forceinline__ bool shard_step(ShardState& st, const JumpSlot* jt, u
         n.mid = u32(mid);
         n.hi = x2 * m + u32(mid >> 32);
         const JumpSlot next = shard_jump_entry(jt, n.lo);
+#if ARU_WINDOW_SHIFT
+        const JumpSlot current = st.e;
+        st.e = next;
+        hash ^= n.lo + 1;
+        return window_exit<true>(n, limit, current, next);
+#else
 #if ARU_MERGE_EXITS
         if (slot_entry(next) & JUMP_OEE) limit = st.limit.oee;
         if (slot_entry(st.e) & JUMP_J2) limit = st.limit.j2;
@@ -365,6 +387,7 @@ __device__ __forceinline__ bool shard_step(ShardState& st, const JumpSlot* jt, u
         st.e = next;
         hash ^= n.lo + 1;
         return shard_less3(n, limit);
+#endif
     }
 #endif
     if (shard_below<JUMP_GUARD_BITS>(n)) {
@@ -379,11 +402,18 @@ __device__ __forceinline__ bool shard_step(ShardState& st, const JumpSlot* jt, u
         const u64 hi = u64(x2) * m + (mid >> 32);
         n = {u32(lo), u32(mid), u32(hi), x3 * m + u32(hi >> 32)};
         const JumpSlot next = shard_jump_entry(jt, n.lo);
+#if ARU_WINDOW_SHIFT
+        const JumpSlot current = st.e;
+        st.e = next;
+        hash ^= n.lo + 1;
+        return window_exit<false>(n, limit, current, next);
+#else
 #if ARU_MERGE_EXITS
         if (slot_entry(next) & JUMP_OEE) limit = st.limit.oee;
         if (slot_entry(st.e) & JUMP_J2) limit = st.limit.j2;
 #endif
         st.e = next;
+#endif
     } else {
         shard_pair<true>(n, cutoff);
         shard_pair<true>(n, cutoff);

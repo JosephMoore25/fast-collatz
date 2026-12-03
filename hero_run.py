@@ -1289,7 +1289,7 @@ CONFIG_DEFAULTS = collections.OrderedDict([
         ("dir", ""), ("bits", "72"), ("unit_minutes", "1"), ("rate", "6e8"), ("require_check", "yes")])),
     ("build", collections.OrderedDict([
         ("arch", "auto"), ("nvcc", "auto"), ("lookahead", "32"), ("wide_groups", "16"), ("narrow_bits", ""),
-        ("jump", "13"), ("cutoff", "123"), ("merge", "1"), ("preimage_mod", "81"), ("fast", "yes"),
+        ("jump", "13"), ("cutoff", "123"), ("merge", "1"), ("window_shift", "0"), ("preimage_mod", "81"), ("fast", "yes"),
         ("unroll", ""), ("jump_wide", "0"), ("block_threads", ""), ("gpu_expand", "0"), ("extra", "")])),
     ("node", collections.OrderedDict()),
     ("coordinator", collections.OrderedDict()),
@@ -1492,6 +1492,8 @@ class BuildSpec:
             ("ARU_LOOKAHEAD_WIDE_GROUPS", str(wide)), ("ARU_LOOKAHEAD_NARROW_BITS", str(narrow)),
             ("ARU_JUMP_BITS", str(k)), ("ARU_MERGE_EXITS", str(merge)), ("ARU_PREIMAGE_MOD", str(mod)),
             ("ARU_CUTOFF_BITS", str(c))])
+        if int(s["window_shift"]):
+            m["ARU_WINDOW_SHIFT"] = str(int(s["window_shift"]))
         if parse_bool(s["fast"]):
             m.update(FAST_MACROS)
         if s["unroll"]:
@@ -1511,6 +1513,11 @@ class BuildSpec:
                 self.raw.append(tok)
         for name, value in extra_macros:
             m[name] = value
+        self.window_shift = int(m.get("ARU_WINDOW_SHIFT", 0))
+        if not 0 <= self.window_shift <= 7:
+            raise ValueError("window_shift must be between 0 and 7")
+        if self.window_shift:
+            self.rules += "-W%d" % self.window_shift
         self.macros = m
         ident = json.dumps([self.arch, [(k2, v) for k2, v in m.items() if k2 != "ARU_MAXBITS"], self.raw,
                             source_digest()])
@@ -1887,9 +1894,10 @@ def cmd_check(args):
 
     bins = build_all(small_specs + [sample_spec, sample_forced], os.path.join(out, "bin"))
     failed = [str(b) for b in bins.values() if isinstance(b, BuildError)]
-    ref = os.path.join(out, "ref_check-C%d" % spec.rule_args[6])
+    ref = os.path.join(out, "ref_check-C%d-W%d" % (spec.rule_args[6], spec.window_shift))
     r = subprocess.run([os.environ.get("CXX", "g++"), "-O2", "-std=c++17", "-pthread",
-                        "-DREF_CUTOFF_BITS=%d" % spec.rule_args[6], "-o", ref, os.path.join(HERE, "tools", "ref_check.cpp")],
+                        "-DREF_CUTOFF_BITS=%d" % spec.rule_args[6], "-DARU_WINDOW_SHIFT=%d" % spec.window_shift,
+                        "-o", ref, os.path.join(HERE, "tools", "ref_check.cpp")],
                        capture_output=True, text=True)
     if r.returncode:
         failed.append("ref_check build failed: " + r.stderr[-800:])

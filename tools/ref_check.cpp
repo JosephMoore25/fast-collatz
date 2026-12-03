@@ -23,6 +23,10 @@
 #include <algorithm>
 using u32 = uint32_t; using u64 = uint64_t; using u128 = unsigned __int128;
 
+#ifndef ARU_WINDOW_SHIFT
+#define ARU_WINDOW_SHIFT 0
+#endif
+
 static int N, B, K, MERGE, MOD, MBI, TPO, WIDE, NARROW;
 constexpr int NUM = 306, DEN = 485; // 485/306 > log2(3)
 #ifndef REF_CUTOFF_BITS
@@ -69,7 +73,7 @@ static bool preimage_kept(u64 r) { // r = start mod MOD
 struct Result {
     u32 hash = 0;
     u64 starts = 0, leaves = 0, cpu_leaves = 0, candidates = 0, rounds = 0;
-    u64 exit_descent = 0, exit_j2 = 0, exit_oee = 0;
+    u64 exit_descent = 0, exit_j2 = 0, exit_oee = 0, exit_dip = 0;
     std::vector<u128> cutoffs;
 };
 
@@ -110,6 +114,38 @@ static void step3(u128 s, u128 m, Result& r) {
         r.hash ^= u32(m + 1);
         if (m + 1 < s) { r.exit_descent++; return; }
         if (!MERGE || s < 64) continue;
+        if (ARU_WINDOW_SHIFT) {
+            if ((m >> ARU_WINDOW_SHIFT) >= s - 1) continue;
+            const u64 period = u64(1) << K, residue = u64(m) % period;
+            u128 low = residue, high = residue + period, actual = m;
+            u32 q = 0;
+            for (int i = 0; i < K; ++i) {
+                low = T(low); high = T(high); actual = T(actual);
+                for (int a = 1; a <= ARU_WINDOW_SHIFT; ++a)
+                    if ((low << a) < residue && ((high - low) << a) <= period) {
+                        if ((actual << a) >= m) fail("bad window factor", s);
+                        q = std::max(q, u32(a));
+                    }
+            }
+            if (f >= 2 && m % 9 == 8) {
+                const u128 partner = 4 * ((m + 1) / 9) - 1;
+                if (T(T(partner)) != m) fail("bad J2 witness", s);
+                q = std::max(q, 1u);
+            }
+            const int odd = trailing_ones(m);
+            if (odd && odd + 2 <= K) {
+                u128 v = m;
+                for (int i = 0; i < odd; ++i) v = T(v);
+                if (v % 4 == 0) {
+                    u128 partner = (m - 1) / 2;
+                    for (int i = 0; i < odd + 1; ++i) partner = T(partner);
+                    if (partner != T(T(v))) fail("bad OEE witness", s);
+                    q = std::max(q, 1u);
+                }
+            }
+            if ((m >> q) < s - 1) { r.exit_dip++; return; }
+            continue;
+        }
         // m = 8 mod 9 (with >= 2 odd steps in the window, so it is a property of the
         // window's residue): m = T^2(n1) with n1 = 4(m + 1)/9 - 1.
         if (f >= 2 && m % 9 == 8 && m + 1 <= 9 * (s / 4)) {
@@ -188,9 +224,11 @@ int main(int argc, char** argv) {
     for (auto& r : res) {
         all.hash ^= r.hash; all.starts += r.starts; all.leaves += r.leaves; all.cpu_leaves += r.cpu_leaves;
         all.candidates += r.candidates; all.rounds += r.rounds;
-        all.exit_descent += r.exit_descent; all.exit_j2 += r.exit_j2; all.exit_oee += r.exit_oee;
+        all.exit_descent += r.exit_descent; all.exit_j2 += r.exit_j2; all.exit_oee += r.exit_oee; all.exit_dip += r.exit_dip;
         all.cutoffs.insert(all.cutoffs.end(), r.cutoffs.begin(), r.cutoffs.end());
     }
+    fprintf(stderr, "Window exits = %llu, total rounds = %llu\n",
+            (unsigned long long)all.exit_dip, (unsigned long long)all.rounds);
     std::sort(all.cutoffs.begin(), all.cutoffs.end());
     for (u128 s : all.cutoffs) printf("%llX%016llX\n", (unsigned long long)(u64)(s >> 64), (unsigned long long)(u64)s);
     fprintf(stderr, "N=%d B=%d (groups >= %d: %d) K=%d merge=%d mod=%d: starts %llu, leaves %llu (%llu without lookahead), "

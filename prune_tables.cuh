@@ -130,7 +130,13 @@ inline bool preimage_kept(u32 r) {
 constexpr u32 JUMP_K = ARU_JUMP_BITS ? ARU_JUMP_BITS : 1;
 constexpr u32 JUMP_MASK = (1u << JUMP_K) - 1;
 constexpr u32 JUMP_VALUE_MASK = (1u << 24) - 1;
-constexpr u32 JUMP_J2 = 1u << 30;
+#ifndef ARU_WINDOW_SHIFT
+#define ARU_WINDOW_SHIFT 0
+#endif
+static_assert(ARU_WINDOW_SHIFT >= 0 && ARU_WINDOW_SHIFT <= 7);
+static_assert(!ARU_WINDOW_SHIFT || (ARU_JUMP_BITS && ARU_MERGE_EXITS && ARU_SHARD_WORDS));
+// In window mode bits 29-31 hold the certified shift (including OEE) and bit 28 holds J2.
+constexpr u32 JUMP_J2 = 1u << (ARU_WINDOW_SHIFT ? 28 : 30);
 constexpr u32 JUMP_OEE = 1u << 31;
 __host__ __device__ constexpr u32 jump_value(u32 e) { return e & JUMP_VALUE_MASK; }
 __host__ __device__ constexpr u32 jump_odd(u32 e) { return (e >> 24) & 15; }
@@ -142,12 +148,26 @@ static_assert(JUMP_K <= 15 && JUMP_GUARD_BITS + 10 == CUTOFFPOWER);
 using JumpEntry = u32;
 static const JumpEntry* D_JUMP = nullptr; // device copy, set in main()
 
+__host__ __device__ inline u32 window_shift(u32 entry, u32 next) {
+    const u32 q = next >> 29;
+    return q ? q : u32((entry & JUMP_J2) != 0);
+}
+
 inline std::vector<JumpEntry> build_jump_table() {
     std::vector<JumpEntry> table(size_t(1) << JUMP_K);
     for (u64 r = 0; r < table.size(); r++) {
         u64 v = r; u32 f = 0;
-        for (u32 i = 0; i < JUMP_K; i++) { if (v & 1) { v = (3 * v + 1) / 2; f++; } else v /= 2; }
-        u32 flags = 0;
+        u32 flags = 0, shift = 0;
+        for (u32 i = 1; i <= JUMP_K; i++) {
+            if (v & 1) { v = (3 * v + 1) / 2; f++; } else v /= 2;
+            // For m = r + 2^K h this checkpoint equals v + 3^f 2^(K-i) h.
+            // Bound the intercept and slope separately to prove 2^q T^i(m) < m
+            // for every high part h. Keep the best certificate in the window.
+            for (u32 q = shift + 1; q <= ARU_WINDOW_SHIFT; ++q) {
+                if ((v << q) >= r || (u64(THREEPOWERSU32[f]) << q) > (1u << i)) break;
+                shift = q;
+            }
+        }
         if (ARU_MERGE_EXITS) {
             if (f >= 2 && v % 9 == 8) flags |= JUMP_J2;
             const u32 l = u32(__builtin_ctzll(~r));
@@ -156,6 +176,10 @@ inline std::vector<JumpEntry> build_jump_table() {
                 for (u32 i = 0; i < l; i++) t = (3 * t + 1) / 2;
                 if (t % 4 == 0) flags |= JUMP_OEE;
             }
+        }
+        if (ARU_WINDOW_SHIFT) {
+            if (flags & JUMP_OEE) shift = std::max(shift, 1u);
+            flags = (flags & JUMP_J2) | (shift << 29);
         }
         table[r] = u32(v) | (f << 24) | flags;
     }

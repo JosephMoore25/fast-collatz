@@ -19,7 +19,13 @@ export PATH=/usr/local/cuda/bin:$PATH
 arch=${ARCH:-sm_120}
 mkdir -p "$out"
 cutoff=${CUTOFF:-100}
-g++ -O2 -std=c++17 -pthread -DREF_CUTOFF_BITS=$cutoff -o "$out/ref_check" "$here/tools/ref_check.cpp" || exit 1
+ref_flags=("-DREF_CUTOFF_BITS=$cutoff")
+for flag in ${EXTRA:-}; do
+    case "$flag" in
+        -DARU_WINDOW_SHIFT|-DARU_WINDOW_SHIFT=*) ref_flags+=("$flag") ;;
+    esac
+done
+g++ -O2 -std=c++17 -pthread "${ref_flags[@]}" -o "$out/ref_check" "$here/tools/ref_check.cpp" || exit 1
 
 # Build every variant in parallel.
 for n in $ns; do for c in $cfgs; do
