@@ -130,17 +130,39 @@ struct ShardPipeline {
     u32* mod9;
 };
 
+#ifndef ARU_SHARD_WAVES
+#define ARU_SHARD_WAVES 1 // persistent blocks per launch, in units of a full GPU
+#endif
+// Blocks that fit on the GPU at once, times ARU_SHARD_WAVES. Every block loads the jump
+// table into shared memory once and then loops over prefixes.
+static u32 shard_grid_limit() {
+    static const u32 limit = [] {
+        CUDA_CHECK(cudaFuncSetAttribute(shard72_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        int(SHARD_DYNAMIC_SMEM)));
+        int device = 0, sms = 0, per_sm = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, shard72_kernel, ARU_THREADS,
+                                                                 SHARD_DYNAMIC_SMEM));
+        if (per_sm == 0) { fprintf(stderr, "shard72_kernel does not fit on an SM\n"); std::exit(EXIT_FAILURE); }
+        fprintf(stderr, "Shard kernel: %d SMs x %d blocks of %d threads, %zu bytes shared memory.\n",
+                sms, per_sm, ARU_THREADS, SHARD_DYNAMIC_SMEM);
+        return u32(sms * per_sm * ARU_SHARD_WAVES);
+    }();
+    return limit;
+}
+
 static void enqueue_shard_kernel(ShardPipeline& pipeline, ShardBatch& batch, PrecomputedData* data) {
     const u32 prefixes = batch.words / ARU_SHARD_WORDS;
     const u32 threads = prefixes * (ARU_SHARD_KERNEL ? 32 : 1);
-    const u32 blocks = (threads + ARU_THREADS - 1) / ARU_THREADS;
+    const u32 blocks = std::min((threads + ARU_THREADS - 1) / ARU_THREADS, shard_grid_limit());
     const u128 power = THREEPOWERS[batch.threepower];
     CUDA_CHECK(cudaMemsetAsync(batch.output, 0, sizeof(batch.pageable_output), batch.stream));
-    shard72_kernel<<<blocks, ARU_THREADS, 0, batch.stream>>>(
+    shard72_kernel<<<blocks, ARU_THREADS, SHARD_DYNAMIC_SMEM, batch.stream>>>(
         pipeline.flat, pipeline.mod9, batch.input, {data->shard_base, data->shard_depth},
         batch.group, prefixes, TABLES.magicnumbers[batch.group],
         make_uint3(u32(power), u32(power >> 32), u32(power >> 64)), batch.output,
-        batch.sample_first, batch.sample_count, batch.cutoffs, batch.capacity);
+        batch.sample_first, batch.sample_count, batch.cutoffs, batch.capacity, D_JUMP);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaMemcpyAsync(batch.host_output(), batch.output, sizeof(batch.pageable_output),
                                cudaMemcpyDeviceToHost, batch.stream));

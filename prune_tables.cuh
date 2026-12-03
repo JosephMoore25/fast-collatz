@@ -1,0 +1,150 @@
+#pragma once
+// Tables for the pruning switches (ARU_LOOKAHEAD_BITS, ARU_JUMP_BITS, ARU_MERGE_EXITS,
+// ARU_PREIMAGE_MOD). Included by collatz_cudav7.cu after the constants.
+
+// ---------------------------------------------------------------------------
+// Step 2 lookahead bitvectors BV_g (paper section 4), built on the GPU so that
+// B > 24 is practical. lookahead_maxval is dip'_B / dip_B of Definition 4.3 in
+// units of 306k - 485f, for the low B bits of m + 1 (the record's "number").
+// It is the same computation as the original CPU precompute (pass 1), which is
+// kept below as precompute_cpu_reference() and compared bit for bit when
+// COLLATZ_CHECK_PRECOMPUTE is set.
+
+__host__ __device__ inline u32 ctz64_hd(u64 x) { // x != 0
+#ifdef __CUDA_ARCH__
+    return u32(__ffsll((long long)x) - 1);
+#else
+    return u32(__builtin_ctzll(x));
+#endif
+}
+
+__host__ __device__ inline bool lookahead_doubleeven(u64 upordown, u32 i) {
+    const u32 a = ctz64_hd((upordown >> i) + 1);
+    if (i + a + 2 > STEPSIZEINITIAL) return false;
+    return ((upordown >> (i + a)) & 0b11) == 0;
+}
+
+__host__ __device__ inline i32 lookahead_maxval(u64 n0) {
+    // Parities of the next B steps. The arithmetic is on m + 1: m odd <=> m + 1 even.
+    u64 upordown = 0;
+    u64 n = n0;
+    for (u32 i = 0; i < STEPSIZEINITIAL; i++) {
+        if (n % 2 == 0) { n = n + n / 2; upordown |= u64(1) << i; }
+        else { n = n / 2 + 1; }
+    }
+    i32 curval = 0, maxval = 0;
+    u32 numevens = 0;
+    bool seen_odd = false;
+    for (u32 i = 0; i < STEPSIZEINITIAL; i++) {
+        if ((upordown >> i) & 1) {
+            // Odd-Even-Even: odd steps from here, then two even steps (Lemma 2.9).
+            if (curval + (i32)NUMERATOR > maxval && lookahead_doubleeven(upordown, i))
+                maxval = curval + NUMERATOR;
+            curval -= (DENOMINATOR - NUMERATOR);
+            numevens = 0;
+            seen_odd = true;
+        } else {
+            curval += NUMERATOR;
+            numevens += 1;
+            // Path-Merging: an even number of even steps after an odd one (Lemma 2.8).
+            if (seen_odd && numevens % 2 == 0 && curval + ((i32)DENOMINATOR - (i32)NUMERATOR) > maxval)
+                maxval = curval + (DENOMINATOR - NUMERATOR);
+        }
+        if (curval > maxval) maxval = curval;
+    }
+    return maxval;
+}
+
+__host__ __device__ inline i32 lookahead_cutoff(u32 group) {
+    return i32(DENOMINATOR * THREEPOWEROFFSET) - i32(NUMERATOR * MAXBITSINITIAL) + i32(group * DENOMINATOR);
+}
+
+// amin[n0] = the smallest group g whose BV_g keeps n0 (16 if none).
+__global__ void lookahead_amin_kernel(u8* amin) {
+    const u64 n0 = u64(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (n0 >> STEPSIZEINITIAL) return;
+    const i32 maxval = lookahead_maxval(n0);
+    u8 m = 16;
+    for (u32 g = 0; g < 16; g++) { if (maxval <= lookahead_cutoff(g)) { m = u8(g); break; } }
+    amin[n0] = m;
+}
+
+// Bit idx of BV_g is n0 = idx * 3^f mod 2^B (the inverse of index = n0 * magic), so
+// that the 2^A suffixes of one prefix are adjacent. The last 32 words repeat the first.
+__global__ void lookahead_bits_kernel(const u8* amin, u32* bv, u32 group, u32 power3) {
+    const u64 word = u64(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (word >= INITIALBITARRAYSIZE) return;
+    const u64 w = word & ((u64(1) << (STEPSIZEINITIAL - 5)) - 1);
+    u32 bits = 0;
+    for (u32 j = 0; j < 32; j++) {
+        const u32 idx = u32(w * 32 + j);
+        const u32 n0 = (idx * power3) & LOOKAHEAD_MASK;
+        if (amin[n0] <= group) bits |= 1u << j;
+    }
+    bv[size_t(group) * INITIALBITARRAYSIZE + word] = bits;
+}
+
+// ---------------------------------------------------------------------------
+// Step 2 preimage sieve: start n is skipped when n = T^j(n1) for some n1 < n, which
+// depends only on n mod PREIMAGE_MOD.
+//  mod 9  (paper 2.2): n = 2 mod 3 is T((2n-1)/3); n = 4 mod 9 is T^3((8n-5)/9).
+//  mod 81 adds n = 10 mod 81: n = T^6((64n - 73)/81), with steps odd, odd, odd, even,
+//  odd, even (e.g. 7 -> 11 -> 17 -> 26 -> 13 -> 20 -> 10). No other class mod 81 has
+//  such a preimage (exhaustive backward search, pruning-study/mod3k.py).
+// Survivors of one prefix fit in the warp's shared-memory list: at most 5/9 (or 44/81)
+// of the 2^LASTBITS suffixes pass the preimage sieve, 572 at most. precompute() checks
+// every row of the sieve against this capacity.
+constexpr u32 SURVIVOR_CAPACITY = 576;
+
+inline bool preimage_kept(u32 r) {
+    const u32 r9 = r % 9;
+    const bool kept9 = r9 == 0 || r9 == 1 || r9 == 3 || r9 == 6 || r9 == 7;
+    if (PREIMAGE_MOD == 9) return kept9;
+    return kept9 && r != 10;
+}
+
+// ---------------------------------------------------------------------------
+// Step 3 jump table (Lemma 2.3): for n = 2^K h + r, T^K(n) = 3^f h + T^K(r), where f is
+// the number of odd steps. Entry r: x = T^K(r) | J2 << 30 | OEE << 31, y = 3^f.
+//  J2:  f >= 2 and T^K(r) = 8 mod 9, so T^K(n) = 8 mod 9 for every n = r mod 2^K.
+//       Then m = T^K(n) = T^2(n1) for n1 = 4(m + 1)/9 - 1 (paper 2.3, the m = 8 mod 9
+//       variant): n1 is odd, T(n1) = 6t - 1 and T^2(n1) = 9t - 1 with m + 1 = 9t.
+//  OEE: r is odd with l trailing ones, l + 2 <= K, and T^l(r) = 0 mod 4: from any
+//       m = r mod 2^K come l odd steps then two even steps, so the path of m joins
+//       that of (m - 1)/2 (Lemma 2.9).
+// Entry r packs T^K(r) < 3^K <= 3^15 < 2^24 in bits 0-23, f in bits 24-27, J2 in bit 30
+// and OEE in bit 31. The GPU keeps the table in shared memory (4 2^K bytes per block).
+constexpr u32 JUMP_K = ARU_JUMP_BITS ? ARU_JUMP_BITS : 1;
+constexpr u32 JUMP_MASK = (1u << JUMP_K) - 1;
+constexpr u32 JUMP_VALUE_MASK = (1u << 24) - 1;
+constexpr u32 JUMP_J2 = 1u << 30;
+constexpr u32 JUMP_OEE = 1u << 31;
+__host__ __device__ constexpr u32 jump_value(u32 e) { return e & JUMP_VALUE_MASK; }
+__host__ __device__ constexpr u32 jump_odd(u32 e) { return (e >> 24) & 15; }
+// From n < 2^JUMP_GUARD_BITS, K <= 17 steps keep n + 1 below 2^CUTOFFPOWER: each step
+// multiplies n + 1 by at most 3/2, and (3/2)^17 2^90 < 2^99.95.
+constexpr u32 JUMP_GUARD_BITS = 90;
+static_assert(JUMP_K <= 15 && CUTOFFPOWER == 100);
+
+using JumpEntry = u32;
+static const JumpEntry* D_JUMP = nullptr; // device copy, set in main()
+
+inline std::vector<JumpEntry> build_jump_table() {
+    std::vector<JumpEntry> table(size_t(1) << JUMP_K);
+    for (u64 r = 0; r < table.size(); r++) {
+        u64 v = r; u32 f = 0;
+        for (u32 i = 0; i < JUMP_K; i++) { if (v & 1) { v = (3 * v + 1) / 2; f++; } else v /= 2; }
+        u32 flags = 0;
+        if (ARU_MERGE_EXITS) {
+            if (f >= 2 && v % 9 == 8) flags |= JUMP_J2;
+            const u32 l = u32(__builtin_ctzll(~r));
+            if (l >= 1 && l + 2 <= JUMP_K) {
+                u64 t = r;
+                for (u32 i = 0; i < l; i++) t = (3 * t + 1) / 2;
+                if (t % 4 == 0) flags |= JUMP_OEE;
+            }
+        }
+        table[r] = u32(v) | (f << 24) | flags;
+    }
+    return table;
+}

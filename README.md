@@ -37,7 +37,114 @@ depth 22 for the whole range; `COLLATZ_SPLITDEPTH` sets an absolute depth),
 which the threads take from a shared queue. Per-case reports
 (`ARU_CASE_REPORT`) and 4-word records need one thread.
 
+## Pruned build (`ARU_PRUNED=1`)
+
+```bash
+nvcc -std=c++17 -O3 -arch=sm_120 -DARU_MAXBITS=72 -DARU_PRUNED=1 -o c72p collatz_cudav7.cu
+```
+
+Without `ARU_PRUNED` the program uses the original rules and reproduces every
+hash in the benchmark table below. `ARU_PRUNED=1` turns on four changes, each
+behind its own switch:
+
+| Switch | Pruned value | What it does |
+|---|---|---|
+| `ARU_JUMP_BITS` | 13 | Step 3 jumps K steps at a time with a 2^K-entry table in shared memory (paper Lemma 2.3): T^K(2^K h + r) = 3^f h + T^K(r). 0 runs odd/even pairs as before. |
+| `ARU_MERGE_EXITS` | 1 | At each jump boundary, also stop when m = 8 mod 9 and 4(m+1)/9 − 1 < s (paper 2.3), or when an odd run and two even steps follow m and (m−1)/2 < s (Lemma 2.9). |
+| `ARU_LOOKAHEAD_BITS` | 32 | Step 2 lookahead width B (was 24). Bitvectors take 2^(B+1) bytes: 8 GiB at B=32. They are now built on the GPU. |
+| `ARU_PREIMAGE_MOD` | 81 | Also skips starts n = 10 mod 81, since n = T^6((64n−73)/81). |
+
+In jump mode, a trajectory at n ≥ 2^90 runs two odd/even pairs per round, as
+before, so the 2^100 cutoff test is unchanged. From n < 2^90, 13 steps cannot
+reach 2^100. `search3` states the full step-3 rules, and the GPU's
+`shard_step` follows them. `ARU_SHARD_UNROLL` now defaults to 3 rounds per
+refill with jumps, and `ARU_PRUNED` sets `ARU_THREADS=1024`. Larger blocks
+share one copy of the table.
+
+On the 72-bit sample (RTX 5070 Ti, 4 threads), GPU busy time falls from
+9.52 s to 4.54 s (2.10×). The jumps alone give 1.65× (5.77 s). Setup takes
+about 9 s at B=32 and 0.3 s at B=24.
+
+### Validating a pruned build
+
+The pruned rules change the hash by design, so three independent checks
+replace the old gates:
+
+1. **Exhaustive reference at small N.** `tools/ref_check.cpp` shares no code
+   with the program. It takes every start n < 2^N one at a time and applies
+   the same rules directly: no search tree, no bitvectors or magic indices, no
+   jump table, plain step-by-step T on 128-bit integers. It verifies each
+   merge exit exactly, by computing the smaller number and following its path.
+   `tools/validate_small.sh OUTDIR "28 32 36" "24:0:0:9 24:13:1:9 32:13:1:81"`
+   builds the program for each N and `B:K:MERGE:MOD`, forces GPU-against-CPU
+   whole-batch spot checks, and compares the hash and cutoff list with the
+   reference. With `COLLATZ_CHECK_PRECOMPUTE=1` the program also compares its
+   GPU bitvectors with the original CPU construction; the script sets it for
+   B ≤ 28.
+2. **GPU against the CPU mirror.** `search2`/`search3` implement the same
+   rules. Build with `-DARU_FORCE_SPOTCHECK=1` to compare whole batches.
+3. **Cutoff audit.** Small N never reaches 2^90, so the cutoff path is
+   checked on the 72-bit sample:
+   `python3 tools/audit_cutoffs.py --jump 13 --lookahead 32 --mod 81 OLD.hex NEW.hex`.
+   It replays every start in only one of the two lists with exact integers
+   and explains each one. A start can leave the list only with a verified
+   certificate: a step-2 descent or merge inside the lookahead window, the
+   mod 81 preimage, or a step-3 exit before 2^100. A start can join only when
+   the new rules really reach 2^100 after the old rules exited at a brief dip
+   below the start.
+
+Results on 3 Dec 2026:
+
+- All small-N comparisons pass. N = 24, 28, 30, 32 and 36 were run with the
+  old rules, K = 12, 13 and 14 with and without merges, B = 28 and 32, and
+  mod 81: 24 runs in all.
+- The 72-bit audits leave nothing unexplained. With B=32 and mod 81: 2,742
+  starts leave the list (2,670 by mod 81, 38 by step-2 certificates, 34 by
+  step-3 exits), 48 join, and 118,548 are in both.
+
+Gate hashes, old rules against `ARU_PRUNED=1` (RTX 5070 Ti). Both builds give
+the same hash at 1 and 4 threads. The old-rules hashes stay the reference until
+Joseph decides otherwise; a build without `ARU_PRUNED` still reproduces them
+(N=45 re-checked on the committed tree).
+
+| Run | Old rules hash | Pruned hash | Cutoff starts, old → pruned |
+|---|---|---|---|
+| N=45 | 67ADD238 | 514C342E | 0 → 0 |
+| N=49 | F1C5814E | B53548AB | 0 → 0 |
+| N=52 | D3DDFAE9 | 4471B1B3 | 2 → 2 (the same starts) |
+| 72-bit sample `benchmark-data/shards72-timing.txt` | AE68CF5A | C6BDAF91 | 121,290 → 118,596 (audited above) |
+
+Times, whole range or 72-bit sample, one run each on an idle GPU, in seconds.
+"Old" is the step-kernel build (default rules). Setup is 8.9 s for the pruned
+build at B=32 (bitvector build and an 8 GiB host copy) and 0.3 s for the old
+build. It is fixed per process, so the speedup column subtracts it from both;
+on a long run it vanishes.
+
+| Run | Threads | Old wall | Pruned wall | Pruned wall − setup | Speedup, excluding setup |
+|---|---:|---:|---:|---:|---:|
+| N=45 | 4 | 1.83 | 9.95 | 0.99 | 1.57× |
+| N=45 | 1 | 2.05 | 10.37 | 1.47 | 1.20× |
+| N=49 | 4 | 13.67 | 15.48 | 6.57 | 2.04× |
+| N=49 | 1 | 15.60 | 22.46 | 13.55 | 1.13× |
+| N=52 | 4 | 86.48 | **50.10** | 41.19 | **2.09×** |
+| N=52 | 1 | — | 97.20 | 88.28 | — |
+| 72-bit sample | 4 | 10.46 | 13.90 | 5.02 | 2.03× |
+| 72-bit sample | 1 | 11.62 | 18.63 | 9.77 | 1.16× |
+
+- **At 4 threads the pruned build is about 2× faster** once setup is excluded,
+  matching the GPU busy time on the 72-bit sample (9.52 s → 4.54 s).
+- **At 1 thread the CPU tree search is the limit,** so the gain is only
+  1.1–1.2×. N=52 takes 97.2 s at 1 thread against 50.1 s at 4. The old build
+  was not run at N=52 with 1 thread; the host pipeline before the step kernel
+  took 110.5 s.
+- **Not yet measured with the pruned build:** N=46–48, 50 and 51, and an nsys
+  busy time at N=52.
+- Raw results: [benchmark-data/sweep-pruned.txt](benchmark-data/sweep-pruned.txt).
+
 ## Benchmarks (RTX 5070 Ti, N=45–52)
+
+These are the old (default) rules. The `ARU_PRUNED=1` times and hashes are
+compared with them under [Pruned build](#pruned-build-aru_pruned1).
 
 Whole range (`3 2 2 9 1 0`), one run each on an idle GPU, default build
 (1M-prefix batches). Times are wall-clock seconds. The step-kernel columns are

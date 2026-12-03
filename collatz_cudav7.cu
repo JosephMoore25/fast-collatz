@@ -57,7 +57,11 @@ using u128 = __uint128_t;
 #define ARU_REUSE_BUFFERS 1
 #endif
 #ifndef ARU_THREADS
+#if defined(ARU_PRUNED) && ARU_PRUNED
+#define ARU_THREADS 1024
+#else
 #define ARU_THREADS 256
+#endif
 #endif
 #ifndef ARU_BATCHSIZE
 #define ARU_BATCHSIZE (1u << 20)
@@ -112,6 +116,43 @@ using u128 = __uint128_t;
 #ifndef ARU_SHARD_POWER_LUT
 #define ARU_SHARD_POWER_LUT 0
 #endif
+// Pruning switches. The defaults reproduce the reference hashes in the README.
+// ARU_PRUNED=1 selects the validated pruned set (see README): 13-step jumps with merge
+// exits, lookahead B = 32 and the mod 81 preimage sieve, with 1024-thread blocks.
+#ifndef ARU_PRUNED
+#define ARU_PRUNED 0
+#endif
+#if ARU_PRUNED
+#ifndef ARU_LOOKAHEAD_BITS
+#define ARU_LOOKAHEAD_BITS 32
+#endif
+#ifndef ARU_JUMP_BITS
+#define ARU_JUMP_BITS 13
+#endif
+#ifndef ARU_PREIMAGE_MOD
+#define ARU_PREIMAGE_MOD 81
+#endif
+#endif
+// ARU_LOOKAHEAD_BITS: B, the lookahead width of step 2 (the paper's B = 24).
+// ARU_JUMP_BITS: 0 runs step 3 as odd/even pairs; K > 0 runs it as K-step table jumps.
+// ARU_MERGE_EXITS: with jumps, also stop at jump boundaries when a merge rule applies.
+// ARU_PREIMAGE_MOD: 9 (the paper's mod 9 preimage sieve) or 81.
+#ifndef ARU_LOOKAHEAD_BITS
+#define ARU_LOOKAHEAD_BITS 24
+#endif
+#ifndef ARU_JUMP_BITS
+#define ARU_JUMP_BITS 0
+#endif
+#ifndef ARU_MERGE_EXITS
+#define ARU_MERGE_EXITS (ARU_JUMP_BITS ? 1 : 0)
+#endif
+#ifndef ARU_PREIMAGE_MOD
+#define ARU_PREIMAGE_MOD 9
+#endif
+static_assert(ARU_LOOKAHEAD_BITS >= 16 && ARU_LOOKAHEAD_BITS <= 32);
+static_assert(ARU_JUMP_BITS == 0 || (ARU_JUMP_BITS >= 8 && ARU_JUMP_BITS <= 15));
+static_assert(!ARU_MERGE_EXITS || ARU_JUMP_BITS);
+static_assert(ARU_PREIMAGE_MOD == 9 || ARU_PREIMAGE_MOD == 81);
 const u32 MAXBITS = ARU_MAXBITS;
 static_assert(!ARU_SHARD_WORDS || (!ARU_COMPACT_PREFIX && !ARU_LOOKAHEAD_ORDER));
 static_assert(!ARU_SHARD_WORDS || (ARU_SHARD_WORDS == 4 || ARU_SHARD_WORDS == 5 || ARU_SHARD_WORDS == 8));
@@ -119,7 +160,9 @@ static_assert(ARU_SHARD_SLOTS > 0 && ARU_SHARD_CUTOFF_CAPACITY > 0);
 const u32 CUTOFFPOWER = 100;
 const u128 LARGENUMBERCUTOFF = (u128)1 << CUTOFFPOWER;
 const u32 U32LARGENUMBERCUTOFF = (u32)1 << (CUTOFFPOWER - 96);
-const u32 STEPSIZEINITIAL = 24;
+const u32 STEPSIZEINITIAL = ARU_LOOKAHEAD_BITS;
+const u32 LOOKAHEAD_MASK = u32((u64(1) << STEPSIZEINITIAL) - 1);
+const u32 PREIMAGE_MOD = ARU_PREIMAGE_MOD;
 const u32 LASTBITS = 10;
 const u32 BATCHSIZE = ARU_BATCHSIZE;
 static_assert(BATCHSIZE > 0);
@@ -144,23 +187,30 @@ constexpr u32 THREEPOWERSU32[17] = {1, 3, 9, 27, 81, 243, 729, 2187, 6561,
                                     4782969, 14348907, 43046721};
 
 __constant__ uint16_t THREEPOWERSU16[9] = {1, 3, 9, 27, 81, 243, 729, 2187, 6561};
+__constant__ u32 THREEPOWERS_DEV[16] = {1, 3, 9, 27, 81, 243, 729, 2187, 6561, 19683, 59049,
+                                        177147, 531441, 1594323, 4782969, 14348907};
 
 u128 THREEPOWERS[80]; // Initialised in main()
 
 #define MAXBITSINITIAL (MAXBITS - LASTBITS)
 #define ONETHIRD 2863311531 // Inverse to 3 in the units of Z/(2^32)
 #define THREEPOWEROFFSET (MAXBITSINITIAL * NUMERATOR / DENOMINATOR + 1)
-#define INITIALBITARRAYSIZE ((1 << (STEPSIZEINITIAL - 5)) + ((1 << LASTBITS) + 31)/32)
+#define INITIALBITARRAYSIZE ((size_t(1) << (STEPSIZEINITIAL - 5)) + ((1 << LASTBITS) + 31)/32)
 #define ctzu32 __builtin_ctz
+
+#include "prune_tables.cuh"
 
 struct ShardPipeline;
 
 // Lookup tables, written once by main() and precompute(), then read-only and
 // shared by every worker thread.
 struct Tables {
-    std::array<std::vector<u32>, 16> initialbitarray;
+    // The 16 lookahead bitvectors BV_g, INITIALBITARRAYSIZE words each.
+    std::vector<u32> lookahead;
+    const u32* bv(u32 g) const { return lookahead.data() + size_t(g) * INITIALBITARRAYSIZE; }
     std::array<u32, 16> magicnumbers; // Inverses of certain powers of 3
-    std::array<std::vector<u32>, 9> mod9sieve;
+    std::vector<std::vector<u32>> mod9sieve; // PREIMAGE_MOD rows of 2^LASTBITS bits
+    std::vector<JumpEntry> jump;              // 2^ARU_JUMP_BITS entries when jumps are on
 };
 static Tables TABLES;
 
@@ -220,7 +270,7 @@ static void check_cuda(cudaError_t result, const char* operation) {
 #define CUDA_CHECK(call) check_cuda((call), #call)
 
 // Function declarations
-void precompute(PrecomputedData* data);
+void precompute(PrecomputedData* data, u32* d_flat);
 u64 search1(u128 base, u32 sigfig, u32 threepower, PrefixValue number,
             u32 doubleeven, u32 numevens, PrecomputedData* data,
             u32* d_flat, u32* d_flatmod9sieve);
@@ -256,11 +306,7 @@ int main() {
 
     PrecomputedData data {};
 
-    for (auto& v : TABLES.initialbitarray)
-        v.resize(INITIALBITARRAYSIZE);
-
-    for (auto& v : TABLES.mod9sieve)
-        v.resize(LASTBITSTEPS);
+    TABLES.mod9sieve.assign(PREIMAGE_MOD, std::vector<u32>(LASTBITSTEPS));
 
     u32 magicnumber = 1;
     for (isize i = 1; i < 128; i++) {
@@ -270,51 +316,33 @@ int main() {
         }
     }
 
-    // Create the CUDA context while the CPU precomputes the lookahead bitvectors.
-    std::thread cuda_init([] {
-        CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync));
-        CUDA_CHECK(cudaFree(0));
-    });
-    precompute(&data);
-    cuda_init.join();
-
-    // Put initialbitarray on the GPU:
-    isize rows = TABLES.initialbitarray.size();
-    isize cols = TABLES.initialbitarray[0].size();
-
-    // Flatten
-    std::vector<u32> flat(rows * cols);
-    for (isize r = 0; r < rows; ++r) {
-        std::memcpy(&flat[r * cols],
-                    TABLES.initialbitarray[r].data(),
-                    cols * sizeof(u32));
-    }
-
-    // Allocate device memory
+    CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync));
+    CUDA_CHECK(cudaFree(0));
+    // The lookahead bitvectors are built on the GPU (precompute) and copied back for
+    // the CPU mirror (search2).
     u32* d_flat;
-    CUDA_CHECK(cudaMalloc(&d_flat, flat.size() * sizeof(u32)));
+    CUDA_CHECK(cudaMalloc(&d_flat, 16 * INITIALBITARRAYSIZE * sizeof(u32)));
+    precompute(&data, d_flat);
 
-    // Copy ONCE
-    CUDA_CHECK(cudaMemcpy(d_flat, flat.data(), flat.size() * sizeof(u32), cudaMemcpyHostToDevice));
-
-    // Put mod9sieve on the GPU:
-    rows = 9;
-    cols = TABLES.mod9sieve[0].size();
-
-    // Flatten
-    std::vector<u32> flatmod9sieve(rows * cols);
-    for (isize r = 0; r < rows; ++r) {
-        std::memcpy(&flatmod9sieve[r * cols],
-                    TABLES.mod9sieve[r].data(),
-                    cols * sizeof(u32));
+    // Put the preimage sieve on the GPU:
+    std::vector<u32> flatmod9sieve(size_t(PREIMAGE_MOD) * LASTBITSTEPS);
+    for (u32 r = 0; r < PREIMAGE_MOD; ++r) {
+        std::memcpy(&flatmod9sieve[size_t(r) * LASTBITSTEPS], TABLES.mod9sieve[r].data(),
+                    LASTBITSTEPS * sizeof(u32));
     }
-
-    // Allocate device memory
     u32* d_flatmod9sieve;
     CUDA_CHECK(cudaMalloc(&d_flatmod9sieve, flatmod9sieve.size() * sizeof(u32)));
-
-    // Copy ONCE
     CUDA_CHECK(cudaMemcpy(d_flatmod9sieve, flatmod9sieve.data(), flatmod9sieve.size() * sizeof(u32), cudaMemcpyHostToDevice));
+
+#if ARU_JUMP_BITS
+    TABLES.jump = build_jump_table();
+    JumpEntry* d_jump;
+    CUDA_CHECK(cudaMalloc(&d_jump, TABLES.jump.size() * sizeof(JumpEntry)));
+    CUDA_CHECK(cudaMemcpy(d_jump, TABLES.jump.data(), TABLES.jump.size() * sizeof(JumpEntry), cudaMemcpyHostToDevice));
+    D_JUMP = d_jump;
+#endif
+    fprintf(stderr, "Pruning: lookahead B=%u, jump K=%u, merge exits %d, preimage mod %u.\n",
+            STEPSIZEINITIAL, ARU_JUMP_BITS, ARU_MERGE_EXITS, PREIMAGE_MOD);
 
     fprintf(stderr, "Setup seconds = %.6f.\n",
             std::chrono::duration<double>(Clock::now() - setup_start).count());
@@ -541,7 +569,7 @@ void compute_kernel(const u32* ARU_RESTRICT flat,
               // (base0_3 & 0x3FFFF) + (base0_3 >> 18) as well
     redmod9 = redmod9 % 9;
 
-    u32 index = (magic * number0_0) & ((1 << STEPSIZEINITIAL) - 1);
+    u32 index = (magic * number0_0) & LOOKAHEAD_MASK;
     u32 offset = index % 32;
 #if ARU_STREAM_MASKS
     SurvivorCursor candidates{
@@ -783,49 +811,36 @@ void compute_kernel(const u32* ARU_RESTRICT flat,
 // Check if there is a string of 1's followed by two 0's, starting from position i of upordown.
 // This is for the Odd-Even-Even sieve.
 bool doubleeven(u32 upordown, u64 i) {
-    u32 a = ctzu32((upordown >> i) + 1);
+    u32 a = u32(__builtin_ctzll((u64(upordown) >> i) + 1));
     if (i + a + 2 > STEPSIZEINITIAL) { return false; }
     if (((upordown >> (i + a)) & 0b11) == 0) { return true; }
 
     return false;
 }
 
-void precompute(PrecomputedData* data) {
-    i32 firstcutoff = (i16)(DENOMINATOR * THREEPOWEROFFSET - NUMERATOR * MAXBITSINITIAL);
-    i32 cutoffs[16];
-    for (isize i = 0; i < 16; i++) { cutoffs[i] = firstcutoff + i * DENOMINATOR; }
-
-    u64 wraparoundcutoff = ((1 << LASTBITS) + 31)/32;
-    u64 wraparoundadd    = 1 << (STEPSIZEINITIAL - 5);
-
-    // Pass 1, parallel over n0: the smallest a with maxval <= cutoffs[a] (16 if none).
-    // cutoffs[] is increasing, so n0 belongs to BV_a exactly when a >= amin[n0].
+// The original CPU construction of the lookahead bitvectors, kept as a reference:
+// with COLLATZ_CHECK_PRECOMPUTE set, precompute() compares the GPU tables with it.
+static void precompute_cpu_reference(std::vector<u32>& out) {
+    out.assign(16 * INITIALBITARRAYSIZE, 0);
+    const u64 wraparoundcutoff = ((1 << LASTBITS) + 31)/32;
+    const u64 wraparoundadd    = u64(1) << (STEPSIZEINITIAL - 5);
+    const u64 count = u64(1) << STEPSIZEINITIAL;
     const u32 nthreads = std::max(1u, std::thread::hardware_concurrency());
-    std::vector<u8> amin(1u << STEPSIZEINITIAL);
-    auto pass1 = [&](u32 lo, u32 hi) {
-        for (u32 n0 = lo; n0 < hi; n0++) {
+    std::vector<u8> amin(count);
+    auto pass1 = [&](u64 lo, u64 hi) {
+        for (u64 n0 = lo; n0 < hi; n0++) {
             u32 upordown = 0;
-            u32 n = n0;
+            u32 n = u32(n0);
             for (isize i = 0; i < STEPSIZEINITIAL; i++) {
-                if (n % 2 == 0) {
-                    n = n + n/2;
-                    upordown |= 1 << i;
-                } else {
-                    n = n/2 + 1;
-                }
+                if (n % 2 == 0) { n = n + n/2; upordown |= 1u << i; } else { n = n/2 + 1; }
             }
-            i32 curval = 0;
-            i32 maxval = 0;
+            i32 curval = 0, maxval = 0;
             u32 numevens = 0;
             bool seen_odd = false;
             for (u32 i = 0; i < STEPSIZEINITIAL; i++) {
-
-                if ((upordown & (1 << i)) != 0) {
-                    // Check if the Odd-Even-Even Sieve might be in effect.
+                if ((upordown & (1u << i)) != 0) {
                     if (curval + (i32)NUMERATOR > maxval) {
-                        if (doubleeven(upordown, i) == true) {
-                            maxval = curval + NUMERATOR;
-                        }
+                        if (doubleeven(upordown, i) == true) { maxval = curval + NUMERATOR; }
                     }
                     curval -= (DENOMINATOR - NUMERATOR);
                     numevens = 0;
@@ -833,7 +848,6 @@ void precompute(PrecomputedData* data) {
                 } else {
                     curval += NUMERATOR;
                     numevens += 1;
-                    // Check if the Path-Mergin Sieve might be in effect.
                     if (seen_odd && numevens % 2 == 0) {
                         if (curval + ((i32)DENOMINATOR - (i32)NUMERATOR) > maxval) {
                             maxval = curval + (DENOMINATOR - NUMERATOR);
@@ -843,49 +857,79 @@ void precompute(PrecomputedData* data) {
                 if (curval > maxval) { maxval = curval; }
             }
             u8 m = 16;
-            for (u32 a = 0; a < 16; a++) { if (maxval <= cutoffs[a]) { m = a; break; } }
+            for (u32 g = 0; g < 16; g++) { if (maxval <= lookahead_cutoff(g)) { m = g; break; } }
             amin[n0] = m;
         }
     };
-    // Pass 2, parallel over a: each thread owns whole bitvectors, so no write conflicts.
-    auto pass2 = [&](u32 a) {
-        const u32 magic = TABLES.magicnumbers[a];
-        std::vector<u32>& bv = TABLES.initialbitarray[a];
-        for (u32 n0 = 0; n0 < (1u << STEPSIZEINITIAL); n0++) {
-            if (amin[n0] > a) { continue; }
-            u64 index = (u64)(n0 * magic) & ((1 << STEPSIZEINITIAL) - 1);
+    auto pass2 = [&](u32 g) {
+        const u32 magic = TABLES.magicnumbers[g];
+        u32* bv = out.data() + size_t(g) * INITIALBITARRAYSIZE;
+        for (u64 n0 = 0; n0 < count; n0++) {
+            if (amin[n0] > g) { continue; }
+            u64 index = (u32(n0) * magic) & LOOKAHEAD_MASK;
             bv[index/32] |= (u32)1 << (index % 32);
-            if (index/32 < wraparoundcutoff) {
-                bv[index/32 + wraparoundadd] |= (u32)1 << (index % 32);
-            }
+            if (index/32 < wraparoundcutoff) { bv[index/32 + wraparoundadd] |= (u32)1 << (index % 32); }
         }
     };
     {
         std::vector<std::thread> ts;
-        const u32 chunk = ((1u << STEPSIZEINITIAL) + nthreads - 1) / nthreads;
+        const u64 chunk = (count + nthreads - 1) / nthreads;
         for (u32 t = 0; t < nthreads; t++)
-            ts.emplace_back(pass1, t * chunk, std::min<u32>((t + 1) * chunk, 1u << STEPSIZEINITIAL));
+            ts.emplace_back(pass1, t * chunk, std::min<u64>((t + 1) * chunk, count));
         for (auto& t : ts) t.join();
     }
     {
         std::vector<std::thread> ts;
         std::atomic<u32> next{0};
         for (u32 t = 0; t < std::min(nthreads, 16u); t++)
-            ts.emplace_back([&] { for (u32 a; (a = next.fetch_add(1)) < 16; ) pass2(a); });
+            ts.emplace_back([&] { for (u32 g; (g = next.fetch_add(1)) < 16; ) pass2(g); });
         for (auto& t : ts) t.join();
     }
+}
 
-    u64 redmod9step = u64(((u128)1 << MAXBITSINITIAL) % 9);
+void precompute(PrecomputedData* data, u32* d_flat) {
+    (void)data;
+    // Lookahead bitvectors on the GPU, then a host copy for search2.
+    const u64 count = u64(1) << STEPSIZEINITIAL;
+    u8* d_amin;
+    CUDA_CHECK(cudaMalloc(&d_amin, count));
+    lookahead_amin_kernel<<<u32((count + 255) / 256), 256>>>(d_amin);
+    CUDA_CHECK(cudaGetLastError());
+    for (u32 g = 0; g < 16; g++) {
+        lookahead_bits_kernel<<<u32((INITIALBITARRAYSIZE + 255) / 256), 256>>>(
+            d_amin, d_flat, g, u32(THREEPOWERS[THREEPOWEROFFSET + g]));
+        CUDA_CHECK(cudaGetLastError());
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaFree(d_amin));
+    TABLES.lookahead.resize(16 * INITIALBITARRAYSIZE);
+    CUDA_CHECK(cudaMemcpy(TABLES.lookahead.data(), d_flat, TABLES.lookahead.size() * sizeof(u32),
+                          cudaMemcpyDeviceToHost));
+    const char* check = std::getenv("COLLATZ_CHECK_PRECOMPUTE");
+    if (check && *check && std::strcmp(check, "0") != 0) {
+        std::vector<u32> reference;
+        precompute_cpu_reference(reference);
+        if (reference != TABLES.lookahead) {
+            fprintf(stderr, "Lookahead bitvectors differ between the GPU and the CPU reference\n");
+            std::exit(EXIT_FAILURE);
+        }
+        fprintf(stderr, "Lookahead bitvectors match the CPU reference.\n");
+    }
 
-    // Prepare the Mod 9 Preimage Sieve
-    for (isize a = 0; a < 9; a++) {
-        isize redmod9 = a;
-        for (isize i = 0; i < ((isize)1 << LASTBITS); i++) {
-            if (redmod9 == 0 || redmod9 == 1 || redmod9 == 3 || redmod9 == 6 || redmod9 == 7) {
-                TABLES.mod9sieve[a][i/32] |= (u32)1 << (i % 32);
-            }
-            redmod9 += redmod9step;
-            if (redmod9 >= 9) { redmod9 -= 9; }
+    // The preimage sieve: row r, bit i keeps start = base + i 2^MAXBITSINITIAL for
+    // base = r mod PREIMAGE_MOD.
+    const u32 step = u32(((u128)1 << MAXBITSINITIAL) % PREIMAGE_MOD);
+    for (u32 r = 0; r < PREIMAGE_MOD; r++) {
+        u32 residue = r;
+        for (u32 i = 0; i < (1u << LASTBITS); i++) {
+            if (preimage_kept(residue)) TABLES.mod9sieve[r][i/32] |= (u32)1 << (i % 32);
+            residue = (residue + step) % PREIMAGE_MOD;
+        }
+        u32 kept = 0;
+        for (u32 w : TABLES.mod9sieve[r]) kept += u32(__builtin_popcount(w));
+        if (kept > SURVIVOR_CAPACITY) {
+            fprintf(stderr, "Preimage sieve row %u keeps %u suffixes, more than %u\n", r, kept, SURVIVOR_CAPACITY);
+            std::exit(EXIT_FAILURE);
         }
     }
 }
@@ -1130,21 +1174,20 @@ u64 launchkernel(PrecomputedData* data,
 // is rare. We also use these for spot checking the hash.
 u32 search2(u128 base, u32 threepower, u128 number, PrecomputedData* data, u32 bigindex) {
     u32 hash = 0;
-    isize redmod9 = u64(base % 9);
+    isize redmod9 = u64(base % PREIMAGE_MOD);
 
 
     for (isize a = 0; a < LASTBITSTEPS; a++) {
         u32 temp = TABLES.mod9sieve[redmod9][a];
         if (bigindex < 16) {
             u32 magic = TABLES.magicnumbers[bigindex];
-            u32 index = (magic * (u32)number) & ((1 << STEPSIZEINITIAL) - 1);
+            u32 index = (magic * (u32)number) & LOOKAHEAD_MASK;
             u32 offset = index % 32;
-                // Mod 9 Preimage Sieve:
+            const u32* bv = TABLES.bv(bigindex);
             if (offset == 0) {
-                temp &= TABLES.initialbitarray[bigindex][index/32 + a];
+                temp &= bv[index/32 + a];
             } else {
-                temp &= (TABLES.initialbitarray[bigindex][index/32 + a] >> offset)
-                      | (TABLES.initialbitarray[bigindex][index/32 + a + 1] << (32 - offset));
+                temp &= (bv[index/32 + a] >> offset) | (bv[index/32 + a + 1] << (32 - offset));
             }
         }
         while (temp != 0) {
@@ -1158,6 +1201,53 @@ u32 search2(u128 base, u32 threepower, u128 number, PrecomputedData* data, u32 b
     return hash;
 }
 
+#if ARU_JUMP_BITS
+// Step 3 with K-step jumps; the GPU's shard_round does the same. base is the start s
+// and number is n + 1. The specification, per round, from n = T^62(s):
+//  - if n >= 2^JUMP_GUARD_BITS: two odd/even pairs exactly as without jumps (with the
+//    2^100 cutoff test), mix n + 1 into the hash, and stop if n + 1 < s;
+//  - otherwise n = T^K(n) by the table, mix n + 1 into the hash, and stop if n + 1 < s,
+//    or (merge exits, s >= 64) if n = 8 mod 9 after a window with >= 2 odd steps and
+//    n + 1 <= 9 floor(s / 4), or if an odd run and then two even steps follow n within
+//    the next K steps and n <= 2 s.
+// For s >= 64 the three limits are ordered s - 1 < 2 s + 1 < 9 floor(s / 4), so taking
+// the largest one that applies is the same as testing each.
+u32 search3(u128 base, u128 number, PrecomputedData* data) {
+    u32 hash = 0;
+    u128 n = number - 1;
+    const u128 descent = base - 1;
+    const bool merge = ARU_MERGE_EXITS && base >= 64;
+    const u128 oee_limit = merge ? 2 * base + 1 : descent;
+    const u128 j2_limit = merge ? 9 * (base >> 2) : descent;
+    u32 e = TABLES.jump[u32(n) & JUMP_MASK];
+    while (true) {
+        if (n >> JUMP_GUARD_BITS) {
+            for (int pair = 0; pair < 2; pair++) {
+                u32 a = ctzu32(~(u32)n | (1u << 8));
+                n = THREEPOWERSU32[a] * (n >> a) + THREEPOWERSU32[a] - 1;
+                if (n + 1 >= LARGENUMBERCUTOFF) {
+                    if (data->report_cutoffs) printf("%lX%016lX\n", (u64)(base >> 64), (u64)base);
+                    n = 1;
+                }
+                u32 b = ctzu32((u32)n | (1ul << 31));
+                n >>= b;
+            }
+            hash ^= (u32)(n + 1);
+            e = TABLES.jump[u32(n) & JUMP_MASK];
+            if (n < descent) return hash;
+            continue;
+        }
+        n = (n >> JUMP_K) * THREEPOWERSU32[jump_odd(e)] + jump_value(e);
+        hash ^= (u32)(n + 1);
+        const u32 next = TABLES.jump[u32(n) & JUMP_MASK];
+        u128 limit = descent;
+        if (next & JUMP_OEE) limit = oee_limit;
+        if (e & JUMP_J2) limit = j2_limit;
+        e = next;
+        if (n < limit) return hash;
+    }
+}
+#else
 u32 search3(u128 base, u128 number, PrecomputedData* data) {
     u32 hash = 0;
     while (true) {
@@ -1194,4 +1284,4 @@ u32 search3(u128 base, u128 number, PrecomputedData* data) {
         if (number < base) { return hash; }
     }
 }
-
+#endif
