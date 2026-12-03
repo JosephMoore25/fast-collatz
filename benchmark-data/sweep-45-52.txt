@@ -1,0 +1,16 @@
+N=45 T=4 rc=0 Complete hash = 67ADD238 WALL 2.12 USER 4.34 cutoffs=0
+N=45 T=1 rc=0 Complete hash = 67ADD238 WALL 2.13 USER 4.29 cutoffs=0
+N=46 T=4 rc=0 Complete hash = 3351AA47 WALL 3.18 USER 5.27 cutoffs=0
+N=46 T=1 rc=0 Complete hash = 3351AA47 WALL 3.21 USER 5.16 cutoffs=0
+N=47 T=4 rc=0 Complete hash = 8B8E4CD6 WALL 5.16 USER 7.04 cutoffs=0
+N=47 T=1 rc=0 Complete hash = 8B8E4CD6 WALL 5.31 USER 6.87 cutoffs=0
+N=48 T=4 rc=0 Complete hash = DA4CEAAF WALL 8.82 USER 10.47 cutoffs=0
+N=48 T=1 rc=0 Complete hash = DA4CEAAF WALL 9.33 USER 10.10 cutoffs=0
+N=49 T=4 rc=0 Complete hash = F1C5814E WALL 16.07 USER 17.06 cutoffs=0
+N=49 T=1 rc=0 Complete hash = F1C5814E WALL 17.00 USER 15.67 cutoffs=0
+N=50 T=4 rc=0 Complete hash = 9B4A1985 WALL 29.65 USER 29.35 cutoffs=0
+N=50 T=1 rc=0 Complete hash = 9B4A1985 WALL 31.20 USER 27.74 cutoffs=0
+N=51 T=4 rc=0 Complete hash = 2AB7C94B WALL 54.46 USER 52.60 cutoffs=1
+N=51 T=1 rc=0 Complete hash = 2AB7C94B WALL 57.91 USER 48.91 cutoffs=1
+N=52 T=4 rc=0 Complete hash = D3DDFAE9 WALL 103.09 USER 96.16 cutoffs=2
+N=52 T=1 rc=0 Complete hash = D3DDFAE9 WALL 110.50 USER 90.64 cutoffs=2

@@ -23,6 +23,48 @@ The 55 disjoint cases in `cases_tiny` cover that same search. The solver
 and shell launcher can run long jobs. CUDA's `sm_120` target builds for the
 RTX 5070 Ti.
 
+One process per GPU with several host threads is now the fastest setup:
+
+```bash
+nvcc -std=c++17 -O3 -arch=sm_120 -DARU_MAXBITS=$N -o collatz_cudav7 collatz_cudav7.cu
+echo "3 2 2 9 1 0" | COLLATZ_THREADS=4 ./collatz_cudav7 > cutoffs.hex
+```
+
+`COLLATZ_THREADS` (default 1) host threads each run the CPU tree search and
+feed the GPU through their own pinned buffers and streams. With more than one,
+the input cases are split into subtrees at depth `COLLATZ_SPLITDEPTH`
+(default 22), which the threads take from a shared queue. Per-case reports
+(`ARU_CASE_REPORT`) and 4-word records need one thread.
+
+## Benchmarks (RTX 5070 Ti, N=45–52)
+
+Whole range (`3 2 2 9 1 0`), one run each on an idle GPU, default build
+(1M-prefix batches). Times are wall-clock seconds. The original columns are
+team main before the GPU kernel and host changes (commit 8da6e56).
+
+| N  | Now, 4 threads | Now, 1 thread | Original, 6 processes | Original, 1 process | Hash     |
+|----|---------------:|--------------:|----------------------:|--------------------:|----------|
+| 45 | 2.1            | 2.1           | 6.0                   | 7.8                 | 67ADD238 |
+| 46 | 3.2            | 3.2           | 7.9                   | 12.1                | 3351AA47 |
+| 47 | 5.2            | 5.3           | 11.7                  | 20.8                | 8B8E4CD6 |
+| 48 | 8.8            | 9.3           | 19.1                  | 37.2                | DA4CEAAF |
+| 49 | 16.1           | 17.0          | 32.9                  | 68.8                | F1C5814E |
+| 50 | 29.7           | 31.2          | 61.1                  | 126                 | 9B4A1985 |
+| 51 | 54.5           | 57.9          | —                     | —                   | 2AB7C94B |
+| 52 | 103.1          | 110.5         | 208                   | 446                 | D3DDFAE9 |
+
+![Relative cost per number checked vs N](scaling.svg)
+
+Each extra bit now costs about 1.85× the time (N=48–52). At N=52 one process with
+four threads is 4.3× faster than the original single process and 2.0× faster
+than the original six processes. Every run matched the reference hash. The
+cutoff starts (one at N=51, two at N=52) were replayed exactly with
+`verify_cutoffs.py`. The raw results are in
+[benchmark-data/sweep-45-52.txt](benchmark-data/sweep-45-52.txt); regenerate the
+chart with `python3 benchmark-data/plot_scaling.py benchmark-data/sweep-45-52.txt > scaling.svg`.
+At N=49 the GPU is busy for 15.2 s of the 16.1 s, so the run is GPU-bound
+from four threads on.
+
 ## Optimizations
 
 - Batches up to 1,048,576 prefixes per odd-count group, with partial batches
@@ -35,6 +77,15 @@ RTX 5070 Ti.
 - Three pinned staging slots overlap transfers, computation, and host prefix
   generation. Independently benchmarkable serial and cooperative variants
   remain available.
+- search1 writes records straight into pinned per-group buffers, which are
+  handed to a slot on submit, so there is no extra host copy.
+- Several host threads, each with its own pipeline, share one GPU.
+- Whole-batch CPU spot checks run on a background thread, so the GPU keeps
+  working during the replay (about 2 s per 1M-prefix batch). A mismatch still
+  stops the run with exit code 1, and the hash is reported only after every
+  queued check has passed.
+- The lookahead bitvectors are precomputed in parallel, and the CUDA context
+  is created at the same time.
 - The cutoff buffer counts all events and retries any saturated batch.
   Small CPU spot checks and the existing occasional whole-batch replay
   fail the run on a mismatch.
@@ -52,7 +103,7 @@ Each timed run is capped at 56 seconds, including cutoff replay. Builds and
 waiting for an idle GPU happen before timing. The samples use the full
 72-bit width and a small set of disjoint shards.
 
-![Wall time versus the number of GPU prefixes on 72-bit shards](scaling.svg)
+![Wall time versus the number of GPU prefixes on 72-bit shards](benchmark-data/shards72.svg)
 
 Both builds used four workers and the same launcher on the RTX 5070 Ti.
 On the 1.40-billion-prefix sample the branch took **18.52 s** and team main

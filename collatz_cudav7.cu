@@ -29,6 +29,11 @@
 #include <stdlib.h>
 #include <fstream>
 #include <random>
+#include <thread>
+#include <atomic>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
 
 // This is purely to make the Rust names for integer types work:
 using u8 = std::uint8_t;
@@ -148,20 +153,30 @@ u128 THREEPOWERS[80]; // Initialised in main()
 #define INITIALBITARRAYSIZE ((1 << (STEPSIZEINITIAL - 5)) + ((1 << LASTBITS) + 31)/32)
 #define ctzu32 __builtin_ctz
 
-// Setup the random engine once at the start of your program
-std::random_device rd;
-std::mt19937 gen(41439u);
-std::uniform_int_distribution<> dis(1, SPOTCHECKFREQUENCY);
-
 struct ShardPipeline;
 
-struct PrecomputedData {
+// Lookup tables, written once by main() and precompute(), then read-only and
+// shared by every worker thread.
+struct Tables {
     std::array<std::vector<u32>, 16> initialbitarray;
     std::array<u32, 16> magicnumbers; // Inverses of certain powers of 3
     std::array<std::vector<u32>, 9> mod9sieve;
+};
+static Tables TABLES;
+
+// A search1 starting point, as on one line of a case file.
+struct Task {
+    u128 base;
+    u32 sigfig, threepower;
+    u128 number;
+    u32 doubleeven, numevens;
+};
+
+// Per-worker state. Each host thread owns one, so workers share nothing mutable.
+struct PrecomputedData {
     std::array<std::vector<u32>, 16> bigpairvector2;
-    u32 complete_hash;
-    u32 spot_check_count;
+    u32 complete_hash = 0;
+    u32 spot_check_count = 0;
     u64 prefix_check_count = 0;
     u64 batch_ordinal = 0;
     bool report_cutoffs = true;
@@ -180,6 +195,19 @@ struct PrecomputedData {
 #if ARU_LOOKAHEAD_ORDER
     std::vector<u32> ordered_batch;
 #endif
+#if ARU_SHARD_WORDS
+    // Pinned per-group buffers that search1 writes records into. On submit the
+    // buffer is handed to a pipeline slot, so there is no extra host copy.
+    std::array<u32*, 16> fill{};
+    std::array<size_t, 16> fill_words{};
+#endif
+    // Whole-batch and sampled-prefix spot-check selection.
+    std::mt19937 gen{41439u};
+    std::uniform_int_distribution<> dis{1, (int)SPOTCHECKFREQUENCY};
+    std::mt19937 prefix_rng{196608u};
+    // Task-collection mode (no GPU): stop at sigfig >= splitdepth and record the call.
+    std::vector<Task>* tasks = nullptr;
+    u32 splitdepth = 0;
 };
 
 static void check_cuda(cudaError_t result, const char* operation) {
@@ -202,8 +230,7 @@ u64 launchkernel(PrecomputedData* data, u32 bigindex, u32* d_flat,
                  u32* d_flatmod9sieve, u32 threepower);
 
 #if ARU_SHARD_WORDS
-static void finish_shard_case(PrecomputedData* data);
-static void destroy_shard_pipeline(PrecomputedData* data);
+#include "shard72_batch.hpp"
 #endif
 
 static bool parse_state(const std::string& text, u128& result) {
@@ -219,51 +246,49 @@ static bool parse_state(const std::string& text, u128& result) {
 }
 
 int main() {
+    // More hardware queues, so kernels from many streams do not falsely serialise.
+    setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
     using Clock = std::chrono::steady_clock;
     const auto setup_start = Clock::now();
     // We initialise THREEPOWERS. There is probably a way to do it at compile time.
     u128 a = 1; THREEPOWERS[0] = a;
     for (isize i = 1; i < 80; i++) { a *= 3; THREEPOWERS[i] = a; }
 
-    PrecomputedData data {
-        std::array<std::vector<u32>, 16>{},
-        std::array<u32, 16>{},
-        std::array<std::vector<u32>, 9>{},
-        std::array<std::vector<u32>, 16>{},
-        0,
-        0,
-    };
+    PrecomputedData data {};
 
-    for (auto& v : data.initialbitarray)
+    for (auto& v : TABLES.initialbitarray)
         v.resize(INITIALBITARRAYSIZE);
 
-    for (auto& v : data.mod9sieve)
+    for (auto& v : TABLES.mod9sieve)
         v.resize(LASTBITSTEPS);
 
     u32 magicnumber = 1;
     for (isize i = 1; i < 128; i++) {
         magicnumber *= ONETHIRD;
         if (i >= THREEPOWEROFFSET && i - THREEPOWEROFFSET < 16) {
-            data.magicnumbers[i - THREEPOWEROFFSET] = magicnumber;
+            TABLES.magicnumbers[i - THREEPOWEROFFSET] = magicnumber;
         }
     }
 
+    // Create the CUDA context while the CPU precomputes the lookahead bitvectors.
+    std::thread cuda_init([] {
+        CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync));
+        CUDA_CHECK(cudaFree(0));
+    });
     precompute(&data);
-    // fprintf(stderr, "Finished precompute\n");
+    cuda_init.join();
 
     // Put initialbitarray on the GPU:
-    isize rows = data.initialbitarray.size();
-    isize cols = data.initialbitarray[0].size();
+    isize rows = TABLES.initialbitarray.size();
+    isize cols = TABLES.initialbitarray[0].size();
 
     // Flatten
     std::vector<u32> flat(rows * cols);
     for (isize r = 0; r < rows; ++r) {
         std::memcpy(&flat[r * cols],
-                    data.initialbitarray[r].data(),
+                    TABLES.initialbitarray[r].data(),
                     cols * sizeof(u32));
     }
-
-    CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync));
 
     // Allocate device memory
     u32* d_flat;
@@ -274,13 +299,13 @@ int main() {
 
     // Put mod9sieve on the GPU:
     rows = 9;
-    cols = data.mod9sieve[0].size();
+    cols = TABLES.mod9sieve[0].size();
 
     // Flatten
     std::vector<u32> flatmod9sieve(rows * cols);
     for (isize r = 0; r < rows; ++r) {
         std::memcpy(&flatmod9sieve[r * cols],
-                    data.mod9sieve[r].data(),
+                    TABLES.mod9sieve[r].data(),
                     cols * sizeof(u32));
     }
 
@@ -297,11 +322,10 @@ int main() {
     const bool report_cases = std::getenv("ARU_CASE_REPORT") != nullptr;
     // Root-local records require the root to remain fixed until retirement.
     const bool flush_cases = report_cases || ARU_SHARD_WORDS == 4;
-    u64 total_launches = 0;
-    u64 total_spot_checks = 0;
-    u32 total_hash = 0;
+
+    // Read and check every case first.
+    std::vector<Task> cases;
     std::string line;
-    size_t case_index = 0;
     while (std::getline(std::cin, line)) {
         if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
         std::istringstream input(line);
@@ -314,75 +338,145 @@ int main() {
             !parse_state(value_text, value) || value == 0 || value > THREEPOWERS[odd_steps] ||
             (ARU_SHARD_WORDS == 4 && k + 32 < MAXBITSINITIAL) ||
             (k < 64 && base >= (u64(1) << k))) {
-            fprintf(stderr, "Invalid input on case line %zu\n", case_index + 1);
+            fprintf(stderr, "Invalid input on case line %zu\n", cases.size() + 1);
             return EXIT_FAILURE;
         }
-
-        const auto case_start = Clock::now();
-        if (flush_cases) {
-            data.complete_hash = 0;
-            data.spot_check_count = 0;
-            data.prefix_check_count = 0;
-            data.batch_ordinal = 0;
-        }
-        data.shard_base = base;
-        data.shard_depth = static_cast<u32>(k);
-        data.shard_gpu_prefixes = 0;
-        data.shard_cpu_prefixes = 0;
-        data.shard_retries = 0;
-        u64 launches = search1(base, static_cast<u32>(k), static_cast<u32>(odd_steps),
-                              value, static_cast<u32>(doubleeven), static_cast<u32>(even_steps),
-                              &data, d_flat, d_flatmod9sieve);
-        ++case_index;
-        if (flush_cases) {
-            for (u32 group = 0; group < 16; ++group) {
-                launches += launchkernel(&data, group, d_flat, d_flatmod9sieve, THREEPOWEROFFSET + group);
-            }
-#if ARU_SHARD_WORDS
-            finish_shard_case(&data);
-#endif
-            total_spot_checks += data.spot_check_count;
-            total_hash ^= data.complete_hash;
-            if (report_cases) {
-                if constexpr (MAXBITS == 72) {
-                    fprintf(stderr, "Shard case %zu GPU prefixes=%" PRIu64 " CPU prefixes=%" PRIu64
-                                    " cutoff retries=%u\n",
-                            case_index, data.shard_gpu_prefixes, data.shard_cpu_prefixes, data.shard_retries);
-                }
-                fprintf(stderr, "Case %zu launches=%" PRIu64 " spot_checks=%u prefix_checks=%" PRIu64
-                                " hash=%08X seconds=%.6f\n",
-                        case_index, launches, data.spot_check_count, data.prefix_check_count,
-                        data.complete_hash, std::chrono::duration<double>(Clock::now() - case_start).count());
-            }
-        }
-        total_launches += launches;
+        cases.push_back({base, u32(k), u32(odd_steps), value, u32(doubleeven), u32(even_steps)});
     }
 
-    if (!flush_cases) {
+    // COLLATZ_THREADS host threads (default 1) each run search1 and feed the GPU through
+    // their own pipeline and streams, so their kernels also run on the GPU concurrently.
+    // With more than one, the cases are first split into subtrees at depth
+    // COLLATZ_SPLITDEPTH, which the threads take from a shared counter.
+    const char* env = std::getenv("COLLATZ_THREADS");
+    const u32 nthreads = env ? u32(std::max(1, atoi(env))) : 1;
+    if (nthreads > 1 && flush_cases) {
+        fprintf(stderr, "COLLATZ_THREADS > 1 needs root-independent records and no ARU_CASE_REPORT\n");
+        return EXIT_FAILURE;
+    }
+
+    // Launch every partial batch of one worker and wait for all of its GPU work.
+    auto finish_worker = [&](PrecomputedData& w) {
+        u64 launches = 0;
         for (u32 group = 0; group < 16; ++group) {
-            total_launches += launchkernel(&data, group, d_flat, d_flatmod9sieve, THREEPOWEROFFSET + group);
+            launches += launchkernel(&w, group, d_flat, d_flatmod9sieve, THREEPOWEROFFSET + group);
         }
 #if ARU_SHARD_WORDS
-        finish_shard_case(&data);
+        finish_shard_case(&w);
 #endif
-        total_spot_checks = data.spot_check_count;
-        total_hash = data.complete_hash;
+        return launches;
+    };
+    auto release_worker = [&](PrecomputedData& w) {
+#if ARU_REUSE_BUFFERS
+        if (w.batch_input) CUDA_CHECK(cudaFree(w.batch_input));
+        if (w.batch_hash) CUDA_CHECK(cudaFree(w.batch_hash));
+        w.batch_input = nullptr; w.batch_hash = nullptr;
+#endif
+#if ARU_SHARD_WORDS
+        destroy_shard_pipeline(&w);
+#endif
+    };
+
+    u64 total_launches = 0;
+    u64 total_spot_checks = 0;
+    u32 total_hash = 0;
+    if (nthreads == 1) {
+        size_t case_index = 0;
+        for (const Task& c : cases) {
+            const auto case_start = Clock::now();
+            if (flush_cases) {
+                data.complete_hash = 0;
+                data.spot_check_count = 0;
+                data.prefix_check_count = 0;
+                data.batch_ordinal = 0;
+            }
+            data.shard_base = u64(c.base);
+            data.shard_depth = c.sigfig;
+            data.shard_gpu_prefixes = 0;
+            data.shard_cpu_prefixes = 0;
+            data.shard_retries = 0;
+            u64 launches = search1(c.base, c.sigfig, c.threepower, PrefixValue(c.number),
+                                   c.doubleeven, c.numevens, &data, d_flat, d_flatmod9sieve);
+            ++case_index;
+            if (flush_cases) {
+                launches += finish_worker(data);
+                total_spot_checks += data.spot_check_count;
+                total_hash ^= data.complete_hash;
+                if (report_cases) {
+                    if constexpr (MAXBITS == 72) {
+                        fprintf(stderr, "Shard case %zu GPU prefixes=%" PRIu64 " CPU prefixes=%" PRIu64
+                                        " cutoff retries=%u\n",
+                                case_index, data.shard_gpu_prefixes, data.shard_cpu_prefixes, data.shard_retries);
+                    }
+                    fprintf(stderr, "Case %zu launches=%" PRIu64 " spot_checks=%u prefix_checks=%" PRIu64
+                                    " hash=%08X seconds=%.6f\n",
+                            case_index, launches, data.spot_check_count, data.prefix_check_count,
+                            data.complete_hash, std::chrono::duration<double>(Clock::now() - case_start).count());
+                }
+            }
+            total_launches += launches;
+        }
+        if (!flush_cases) {
+            total_launches += finish_worker(data);
+            total_spot_checks = data.spot_check_count;
+            total_hash = data.complete_hash;
+        }
+        release_worker(data);
+    } else {
+        std::vector<Task> tasks;
+        PrecomputedData collector {};
+        collector.tasks = &tasks;
+        env = std::getenv("COLLATZ_SPLITDEPTH");
+        collector.splitdepth = env ? u32(atoi(env)) : std::min<u32>(MAXBITSINITIAL, 22);
+        for (const Task& c : cases) {
+            search1(c.base, c.sigfig, c.threepower, PrefixValue(c.number),
+                    c.doubleeven, c.numevens, &collector, d_flat, d_flatmod9sieve);
+        }
+        fprintf(stderr, "Threads = %u. Tasks = %zu at depth %u.\n", nthreads, tasks.size(), collector.splitdepth);
+
+        std::vector<PrecomputedData> workers(nthreads);
+        std::vector<u64> launches(nthreads, 0);
+        std::atomic<size_t> next_task{0};
+        std::vector<std::thread> threads;
+        for (u32 i = 0; i < nthreads; ++i) {
+            workers[i].gen.seed(41439u + i);
+            workers[i].prefix_rng.seed(196608u + i);
+            threads.emplace_back([&, i] {
+                PrecomputedData& w = workers[i];
+                for (size_t k; (k = next_task.fetch_add(1)) < tasks.size(); ) {
+                    const Task& t = tasks[k];
+                    w.shard_base = u64(t.base);
+                    w.shard_depth = t.sigfig;
+                    launches[i] += search1(t.base, t.sigfig, t.threepower, PrefixValue(t.number),
+                                           t.doubleeven, t.numevens, &w, d_flat, d_flatmod9sieve);
+                }
+                launches[i] += finish_worker(w);
+                release_worker(w);
+            });
+        }
+        for (auto& t : threads) t.join();
+        for (u32 i = 0; i < nthreads; ++i) {
+            total_launches += launches[i];
+            total_spot_checks += workers[i].spot_check_count;
+            total_hash ^= workers[i].complete_hash;
+        }
     }
-    if (case_index) {
+
+#if ARU_SHARD_WORDS
+    // Spot checks still running in the background must pass before the hash is reported.
+    if (SPOT_CHECKER.finish() != total_spot_checks) {
+        fprintf(stderr, "Not every queued spot check completed\n");
+        return EXIT_FAILURE;
+    }
+#endif
+    if (!cases.empty()) {
         fprintf(stderr, "Number of kernel launches = %" PRIu64 ". Spot checks = %" PRIu64
                         ". Complete hash = %X.\n", total_launches, total_spot_checks, total_hash);
     }
 
-#if ARU_REUSE_BUFFERS
-    CUDA_CHECK(cudaFree(data.batch_input));
-    CUDA_CHECK(cudaFree(data.batch_hash));
-#endif
-#if ARU_SHARD_WORDS
-    destroy_shard_pipeline(&data);
-#endif
     CUDA_CHECK(cudaFree(d_flat));
     CUDA_CHECK(cudaFree(d_flatmod9sieve));
-    return case_index ? EXIT_SUCCESS : EXIT_FAILURE;
+    return cases.empty() ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
 #if ARU_STREAM_MASKS
@@ -700,57 +794,81 @@ void precompute(PrecomputedData* data) {
     u64 wraparoundcutoff = ((1 << LASTBITS) + 31)/32;
     u64 wraparoundadd    = 1 << (STEPSIZEINITIAL - 5);
 
-    for (u32 n0 = 0; n0 < (1 << STEPSIZEINITIAL); n0++) {
-        u32 upordown = 0;
-        u32 n = n0;
-        for (isize i = 0; i < STEPSIZEINITIAL; i++) {
-            if (n % 2 == 0) {
-                n = n + n/2;
-                upordown |= 1 << i;
-            } else {
-                n = n/2 + 1;
+    // Pass 1, parallel over n0: the smallest a with maxval <= cutoffs[a] (16 if none).
+    // cutoffs[] is increasing, so n0 belongs to BV_a exactly when a >= amin[n0].
+    const u32 nthreads = std::max(1u, std::thread::hardware_concurrency());
+    std::vector<u8> amin(1u << STEPSIZEINITIAL);
+    auto pass1 = [&](u32 lo, u32 hi) {
+        for (u32 n0 = lo; n0 < hi; n0++) {
+            u32 upordown = 0;
+            u32 n = n0;
+            for (isize i = 0; i < STEPSIZEINITIAL; i++) {
+                if (n % 2 == 0) {
+                    n = n + n/2;
+                    upordown |= 1 << i;
+                } else {
+                    n = n/2 + 1;
+                }
             }
-        }
-        i32 curval = 0;
-        i32 maxval = 0;
-        u32 numevens = 0;
-        bool seen_odd = false;
-        for (u32 i = 0; i < STEPSIZEINITIAL; i++) {
+            i32 curval = 0;
+            i32 maxval = 0;
+            u32 numevens = 0;
+            bool seen_odd = false;
+            for (u32 i = 0; i < STEPSIZEINITIAL; i++) {
 
-            if ((upordown & (1 << i)) != 0) {
-                // Check if the Odd-Even-Even Sieve might be in effect.
-                if (curval + (i32)NUMERATOR > maxval) {
-                    if (doubleeven(upordown, i) == true) {
-                        maxval = curval + NUMERATOR;
+                if ((upordown & (1 << i)) != 0) {
+                    // Check if the Odd-Even-Even Sieve might be in effect.
+                    if (curval + (i32)NUMERATOR > maxval) {
+                        if (doubleeven(upordown, i) == true) {
+                            maxval = curval + NUMERATOR;
+                        }
+                    }
+                    curval -= (DENOMINATOR - NUMERATOR);
+                    numevens = 0;
+                    seen_odd = true;
+                } else {
+                    curval += NUMERATOR;
+                    numevens += 1;
+                    // Check if the Path-Mergin Sieve might be in effect.
+                    if (seen_odd && numevens % 2 == 0) {
+                        if (curval + ((i32)DENOMINATOR - (i32)NUMERATOR) > maxval) {
+                            maxval = curval + (DENOMINATOR - NUMERATOR);
+                        }
                     }
                 }
-                curval -= (DENOMINATOR - NUMERATOR);
-                numevens = 0;
-                seen_odd = true;
-            } else {
-                curval += NUMERATOR;
-                numevens += 1;
-                // Check if the Path-Mergin Sieve might be in effect.
-                if (seen_odd && numevens % 2 == 0) {
-                    if (curval + ((i32)DENOMINATOR - (i32)NUMERATOR) > maxval) {
-                        maxval = curval + (DENOMINATOR - NUMERATOR);
-                    }
-                }
+                if (curval > maxval) { maxval = curval; }
             }
-            if (curval > maxval) { maxval = curval; }
+            u8 m = 16;
+            for (u32 a = 0; a < 16; a++) { if (maxval <= cutoffs[a]) { m = a; break; } }
+            amin[n0] = m;
         }
-        // Now we record the result in each of the 16 bitvectors BV_i
-        for (isize a = 0; a < 16; a++) {
-            if (maxval <= cutoffs[a]) {
-                u64 index = (u64)(n0 * data->magicnumbers[a]) & ((1 << STEPSIZEINITIAL) - 1);
-
-                data->initialbitarray[a][index/32] |= (u32)1 << (index % 32);
-
-                if (index/32 < wraparoundcutoff) {
-                    data->initialbitarray[a][index/32 + wraparoundadd] |= (u32)1 << (index % 32);
-                }
+    };
+    // Pass 2, parallel over a: each thread owns whole bitvectors, so no write conflicts.
+    auto pass2 = [&](u32 a) {
+        const u32 magic = TABLES.magicnumbers[a];
+        std::vector<u32>& bv = TABLES.initialbitarray[a];
+        for (u32 n0 = 0; n0 < (1u << STEPSIZEINITIAL); n0++) {
+            if (amin[n0] > a) { continue; }
+            u64 index = (u64)(n0 * magic) & ((1 << STEPSIZEINITIAL) - 1);
+            bv[index/32] |= (u32)1 << (index % 32);
+            if (index/32 < wraparoundcutoff) {
+                bv[index/32 + wraparoundadd] |= (u32)1 << (index % 32);
             }
         }
+    };
+    {
+        std::vector<std::thread> ts;
+        const u32 chunk = ((1u << STEPSIZEINITIAL) + nthreads - 1) / nthreads;
+        for (u32 t = 0; t < nthreads; t++)
+            ts.emplace_back(pass1, t * chunk, std::min<u32>((t + 1) * chunk, 1u << STEPSIZEINITIAL));
+        for (auto& t : ts) t.join();
+    }
+    {
+        std::vector<std::thread> ts;
+        std::atomic<u32> next{0};
+        for (u32 t = 0; t < std::min(nthreads, 16u); t++)
+            ts.emplace_back([&] { for (u32 a; (a = next.fetch_add(1)) < 16; ) pass2(a); });
+        for (auto& t : ts) t.join();
     }
 
     u64 redmod9step = u64(((u128)1 << MAXBITSINITIAL) % 9);
@@ -760,7 +878,7 @@ void precompute(PrecomputedData* data) {
         isize redmod9 = a;
         for (isize i = 0; i < ((isize)1 << LASTBITS); i++) {
             if (redmod9 == 0 || redmod9 == 1 || redmod9 == 3 || redmod9 == 6 || redmod9 == 7) {
-                data->mod9sieve[a][i/32] |= (u32)1 << (i % 32);
+                TABLES.mod9sieve[a][i/32] |= (u32)1 << (i % 32);
             }
             redmod9 += redmod9step;
             if (redmod9 >= 9) { redmod9 -= 9; }
@@ -784,6 +902,12 @@ u64 search1(u128 base, //n0
         if (NUMERATOR * (sigfig - 1) >= DENOMINATOR * (threepower - 1)) { return 0; }
     }
 
+    // In task-collection mode, record this subtree for a worker thread instead.
+    if (data->tasks && sigfig >= data->splitdepth) {
+        data->tasks->push_back({base, sigfig, threepower, u128(number), doubleeven, numevens});
+        return 0;
+    }
+
     // If we've reached k == N - A we're done. We either store the result for batch
     // processing on the GPU or, in rare cases, process the case on the CPU.
     if (sigfig == MAXBITSINITIAL) {
@@ -794,17 +918,27 @@ u64 search1(u128 base, //n0
             return 0;
         }
         if constexpr (MAXBITS == 72) ++data->shard_gpu_prefixes;
-#if ARU_SHARD_WORDS == 4 || ARU_SHARD_WORDS == 5
-        const u32 packed[] = {
+#if ARU_SHARD_WORDS
+        // Write the record straight into this group's pinned buffer.
+        u32*& fill = data->fill[bigindex];
+        if (fill == nullptr) fill = alloc_shard_buffer();
+        u32* record = fill + data->fill_words[bigindex];
 #if ARU_SHARD_WORDS == 4
-            u32(base >> data->shard_depth),
+        record[0] = u32(base >> data->shard_depth);
+        record[1] = u32(number); record[2] = u32(number >> 32); record[3] = u32(number >> 64);
+#elif ARU_SHARD_WORDS == 5
+        record[0] = u32(base); record[1] = u32(base >> 32);
+        record[2] = u32(number); record[3] = u32(number >> 32); record[4] = u32(number >> 64);
 #else
-            u32(base), u32(base >> 32),
+        record[0] = u32(base); record[1] = u32(base >> 32);
+        record[2] = u32(base >> 64); record[3] = u32(base >> 96);
+        record[4] = u32(number); record[5] = u32(number >> 32);
+        record[6] = u32(u128(number) >> 64); record[7] = u32(u128(number) >> 96);
 #endif
-            u32(number), u32(number >> 32), u32(number >> 64),
-        };
-        auto& batch = data->bigpairvector2[bigindex];
-        batch.insert(batch.end(), packed, packed + ARU_SHARD_WORDS);
+        data->fill_words[bigindex] += ARU_SHARD_WORDS;
+        if (data->fill_words[bigindex] == SHARD_BUFFER_WORDS) {
+            return launchkernel(data, bigindex, d_flat, d_flatmod9sieve, threepower);
+        }
 #elif ARU_COMPACT_PREFIX
         const u32 high_number_bit = u32(u128(number) >> 64) << COMPACT_HIGH_BIT;
         const u32 record[] = {
@@ -812,6 +946,9 @@ u64 search1(u128 base, //n0
         };
         auto& batch = data->bigpairvector2[bigindex];
         batch.insert(batch.end(), record, record + PREFIX_WORDS);
+        if (batch.size() == size_t(PREFIX_WORDS) * BATCHSIZE) {
+            return launchkernel(data, bigindex, d_flat, d_flatmod9sieve, threepower);
+        }
 #else
         data->bigpairvector2[bigindex].push_back((u32)(base));
         data->bigpairvector2[bigindex].push_back((u32)(base >> 32));
@@ -821,11 +958,10 @@ u64 search1(u128 base, //n0
         data->bigpairvector2[bigindex].push_back((u32)(number >> 32));
         data->bigpairvector2[bigindex].push_back((u32)(number >> 64));
         data->bigpairvector2[bigindex].push_back((u32)(number >> 96));
-#endif
-        constexpr u32 record_words = ARU_SHARD_WORDS ? ARU_SHARD_WORDS : PREFIX_WORDS;
-        if (data->bigpairvector2[bigindex].size() == size_t(record_words) * BATCHSIZE) {
+        if (data->bigpairvector2[bigindex].size() == size_t(PREFIX_WORDS) * BATCHSIZE) {
             return launchkernel(data, bigindex, d_flat, d_flatmod9sieve, threepower);
         }
+#endif
         return 0;
     }
 
@@ -856,9 +992,7 @@ u64 search1(u128 base, //n0
     }
 }
 
-#if ARU_SHARD_WORDS
-#include "shard72_batch.hpp"
-#else
+#if !ARU_SHARD_WORDS
 static u32 reference_prefix(PrecomputedData* data, u32 bigindex, u32 threepower, u32 index) {
     const u32* record = data->bigpairvector2[bigindex].data() + size_t(index) * PREFIX_WORDS;
 #if ARU_COMPACT_PREFIX
@@ -888,7 +1022,7 @@ u64 launchkernel(PrecomputedData* data,
 #if ARU_SHARD_WORDS
     return submit_shard_batch(data, bigindex, d_flat, d_flatmod9sieve, threepower);
 #else
-    u32 magic = data->magicnumbers[bigindex];
+    u32 magic = TABLES.magicnumbers[bigindex];
     u128 threepowervalue = THREEPOWERS[threepower];
 
     const u32 n = data->bigpairvector2[bigindex].size();
@@ -922,8 +1056,7 @@ u64 launchkernel(PrecomputedData* data,
     if (data->batch_ordinal++ % ARU_PREFIX_CHECK_EVERY == 0) {
         sample_count = std::min(SAMPLED_PREFIXES, threads_needed);
         std::uniform_int_distribution<u32> first(0, threads_needed - sample_count);
-        static std::mt19937 prefix_rng(196608u);
-        sample_first = first(prefix_rng);
+        sample_first = first(data->prefix_rng);
     }
 #endif
 
@@ -965,7 +1098,7 @@ u64 launchkernel(PrecomputedData* data,
     }
     data->prefix_check_count += sample_count;
 
-    if ((ARU_FORCE_SPOTCHECK && data->spot_check_count == 0) || dis(gen) == 1) {
+    if ((ARU_FORCE_SPOTCHECK && data->spot_check_count == 0) || data->dis(data->gen) == 1) {
         u32 cpu_hash = 0;
         for (u32 i = 0; i < threads_needed; ++i) {
             cpu_hash ^= reference_prefix(data, bigindex, threepower, i);
@@ -997,17 +1130,17 @@ u32 search2(u128 base, u32 threepower, u128 number, PrecomputedData* data, u32 b
 
 
     for (isize a = 0; a < LASTBITSTEPS; a++) {
-        u32 temp = data->mod9sieve[redmod9][a];
+        u32 temp = TABLES.mod9sieve[redmod9][a];
         if (bigindex < 16) {
-            u32 magic = data->magicnumbers[bigindex];
+            u32 magic = TABLES.magicnumbers[bigindex];
             u32 index = (magic * (u32)number) & ((1 << STEPSIZEINITIAL) - 1);
             u32 offset = index % 32;
                 // Mod 9 Preimage Sieve:
             if (offset == 0) {
-                temp &= data->initialbitarray[bigindex][index/32 + a];
+                temp &= TABLES.initialbitarray[bigindex][index/32 + a];
             } else {
-                temp &= (data->initialbitarray[bigindex][index/32 + a] >> offset)
-                      | (data->initialbitarray[bigindex][index/32 + a + 1] << (32 - offset));
+                temp &= (TABLES.initialbitarray[bigindex][index/32 + a] >> offset)
+                      | (TABLES.initialbitarray[bigindex][index/32 + a + 1] << (32 - offset));
             }
         }
         while (temp != 0) {
