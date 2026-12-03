@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Draw scaling.svg: relative cost per number checked vs N, on a log scale.
 
-Usage: python3 benchmark-data/plot_scaling.py benchmark-data/sweep-45-52.txt \
-           benchmark-data/sweep-step-kernel.txt benchmark-data/sweep-pruned.txt > scaling.svg
-Sweep lines are "N=<n> T=<threads> [pruned] rc=0 Complete hash = <hex> WALL <s> [SETUP <s>] ...";
-other lines are ignored. The files are the host pipeline before the step
-kernel, the step kernel, and the pruned build (ARU_PRUNED=1). Pruned times
-are plotted without their fixed setup (about 9 s for the B=32 bitvectors).
+Usage: python3 benchmark-data/plot_scaling.py benchmark-data/sweep-step-kernel.txt \
+           benchmark-data/sweep-fast.txt > scaling.svg
+Sweep lines are "N=<n> T=<threads> [pruned|fast] rc=0 Complete hash = <hex> WALL <s> [SETUP <s>] ...";
+other lines are ignored. The files are the step kernel (original rules) and one sweep of
+the pruned build (ARU_PRUNED=1) with and without the fast kernel flags, from the same
+tree. Times are plotted without the fixed setup (about 6.6 s for the B=32 bitvectors).
 """
 import math
 import re
@@ -26,25 +26,25 @@ def load(path, tag=""):
     return runs
 
 
-host = load(sys.argv[1])
-kernel = load(sys.argv[2])
-pruned = load(sys.argv[3], "pruned ")
+kernel = load(sys.argv[1])
+pruned = load(sys.argv[2], "pruned ")
+fast = load(sys.argv[2], "fast ")
 
 ref = OLD_1[45]  # normalised to the original single process at N=45
 def rel(n, t):
     return t / 2 ** (n - 45) / ref
 
 # (label, data, colour, dashed). Colours are categorical slots 1-4 of the
-# validated default palette; the original builds are grey context.
-series = [("Pruned, 4 threads", pruned[4], "#257de0", False),
-          ("Pruned, 1 thread", pruned[1], "#f2a600", False),
-          ("Step kernel, 4 threads", kernel[4], "#f47230", False),
-          ("Host pipeline, 4 threads", host[4], "#00b894", False),
+# validated default palette, in order; the original builds are grey context.
+# Fast at 8 threads is within 1% of 4 threads (GPU-bound), so it is not drawn.
+series = [("Fast, 4 threads", fast[4], "#257de0", False),
+          ("Pruned, 4 threads", pruned[4], "#f47230", False),
+          ("Step kernel, 4 threads", kernel[4], "#00b894", False),
           ("Original main, 6 processes", OLD_6, "#a0a0a0", True),
           ("Original main, 1 process", OLD_1, "#c8c8c8", True)]
 
 W, H, L, R, T, B = 760, 480, 70, 600, 124, 404
-LO, HI = 0.03, 1.2
+LO, HI = 0.02, 1.2
 xs = list(range(45, 53))
 X = lambda n: L + 25.6 + (n - 45) * (R - L - 51.2) / 7
 Y = lambda v: B - (math.log10(v) - math.log10(LO)) / (math.log10(HI) - math.log10(LO)) * (B - T)
@@ -56,8 +56,8 @@ out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBo
        '<text x="70" y="42" font-size="12" fill="#6b6b6b">Wall time ÷ 2^(N−45), normalised to the original '
        '1 process at N=45, log scale. Flat = time doubles</text>',
        '<text x="70" y="58" font-size="12" fill="#6b6b6b">per extra bit; lower is better. '
-       'Pruned runs exclude their fixed ~9 s setup. Step kernel measured at N=45, 49, 52.</text>']
-# Legend: the pruned build and the step kernel on the first row, older builds on the second.
+       'Pruned and fast runs exclude their fixed ~6.6 s setup. Step kernel: N=45, 49, 52.</text>']
+# Legend: the current builds on the first row, older builds on the second.
 for row, items in enumerate((series[:3], series[3:])):
     lx, ly = L, 80 + 18 * row
     for label, _, colour, dashed in items:
@@ -65,7 +65,7 @@ for row, items in enumerate((series[:3], series[3:])):
         out.append(f'<line x1="{lx}" x2="{lx+18}" y1="{ly}" y2="{ly}" stroke="{colour}" stroke-width="2"{dash}/>')
         out.append(f'<text x="{lx+23}" y="{ly+4}" font-size="11" fill="#1f1f1f">{label}</text>')
         lx += 23 + len(label) * 5.6 + 18
-for v in (0.03, 0.05, 0.1, 0.2, 0.5, 1.0):
+for v in (0.02, 0.05, 0.1, 0.2, 0.5, 1.0):
     out.append(f'<line x1="{L}" x2="{R}" y1="{Y(v):.1f}" y2="{Y(v):.1f}" stroke="#e7e7e7" stroke-width="1"/>')
     out.append(f'<text x="{L-8}" y="{Y(v)+4:.1f}" font-size="12" fill="#6b6b6b" text-anchor="end">{v:g}</text>')
 for n in xs:

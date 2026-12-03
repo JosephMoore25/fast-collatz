@@ -18,6 +18,8 @@ echo "3 2 2 9 1 0" | COLLATZ_THREADS=4 ./collatz_cudav7 > cutoffs.hex
 python3 verify_cutoffs.py --bits "$N" cutoffs.hex
 ```
 
+Add `-DARU_JUMP_NARROW=1 -DARU_SHARD_CARRY=1 -DARU_SHARD_SMEM_REG=1 -DARU_SHARD_UNROLL=4`
+for the [fast kernel](#fast-kernel-flags): the same hash, about 1.3× faster.
 Drop `-DARU_PRUNED=1` for the original rules (see below). `3 2 2 9 1 0` is the
 whole range; the 55 cases in `cases_tiny` split it, and
 `./run_parallel.sh 6 cases_tiny ./collatz_cudav7` runs them as six processes.
@@ -38,13 +40,17 @@ rules and reproduces the original hashes.
 |---|---|---|
 | `ARU_JUMP_BITS` | 13 | Step 3 advances K steps per lookup in a 2^K-entry shared-memory table (Lemma 2.3: T^K(2^K h + r) = 3^f h + T^K(r)). 0 = odd/even pairs. |
 | `ARU_MERGE_EXITS` | 1 | At each jump boundary, also stop when m ≡ 8 mod 9 and (4m−5)/9 < start (section 2.3), or when an odd run and two even steps follow m and (m−1)/2 < start (Lemma 2.9). |
-| `ARU_LOOKAHEAD_BITS` | 32 | Step 2 lookahead width B (was 24). The bitvectors take 2^(B+1) bytes (8 GiB) and are built on the GPU. |
+| `ARU_LOOKAHEAD_BITS` | 32 | Step 2 lookahead width B (was 24), up to 40. The bitvectors take 2^(B+1) bytes (8 GiB at 32, 128 GiB at 36) on the GPU and again on the host, and are built on the GPU. |
+| `ARU_LOOKAHEAD_WIDE_GROUPS`, `ARU_LOOKAHEAD_NARROW_BITS` | 16, B | Odd-count groups g ≥ WIDE look only NARROW steps ahead. Groups 0–7 hold 99.8% of the candidates, so `-DARU_LOOKAHEAD_BITS=37 -DARU_LOOKAHEAD_WIDE_GROUPS=8 -DARU_LOOKAHEAD_NARROW_BITS=32` (132 GiB) suits a B200. |
+| `ARU_JUMP_WIDE` | 0 | 1 stores {entry, 3^f} in 8-byte table slots, so a jump needs one shared load instead of two dependent ones. Same rules and hash; twice the shared memory (64 KB at K=13, too much for 1024-thread blocks on the 5070 Ti). 5.4% faster at K=12 on the 5070 Ti. |
 | `ARU_PREIMAGE_MOD` | 81 | Also skips n ≡ 10 mod 81, since n = T^6((64n−73)/81). |
 
 It also sets 1024-thread blocks and 3 jump rounds per refill. From n < 2^90,
 13 steps cannot reach 2^100; above that the kernel runs two pairs per round
 as before, so the cutoff test is unchanged. `search3` states the full step-3
-rules for the CPU mirror. Setup takes about 9 s at B=32 (0.3 s at B=24).
+rules for the CPU mirror. Setup takes about 7 s at B=32 (0.3 s at B=24) and
+grows about as B 2^B; each bitvector word recomputes its 32 dips, so the build
+needs no memory beyond the bitvectors.
 
 The pruned rules change the hash by design, so three independent checks
 replace the old gates:
@@ -67,10 +73,94 @@ replace the old gates:
    38 step-2 certificates, 34 step-3 exits) and 48 join (a dip below the start
    between jump boundaries); none is unexplained.
 
+## Fast kernel flags
+
+Three step-3 kernel changes make the pruned build about 1.3× faster without
+changing what it computes. The hash, the per-prefix spot-check hashes and the
+cutoff starts are identical with and without them. They are off by default
+until they have been timed on the B200.
+
+| Switch | Fast | What it does |
+|---|---|---|
+| `ARU_JUMP_NARROW` | 1 | Below 2^88 (2^87 at K=14–15) a K-step jump runs on three words instead of four, since 3^K (2^(G−K) + 1) ≤ 2^96 keeps the result inside 96 bits. Larger values use the four-word jump, and from 2^90 the pairs, as before. |
+| `ARU_SHARD_CARRY` | 1 | A warp no longer waits for its slowest trajectory before starting the next prefix. Idle lanes take the next prefix's survivors at once, which removes the drain rounds (39% of rounds, with about 10 of 32 lanes active). The host only XORs the hash buckets together, so each warp XORs its total into one bucket; sampled prefixes are XORed per candidate into their slots. |
+| `ARU_SHARD_SMEM_REG` | 1 | Reads the jump table and 3^f through a shared-memory base held in a register. Without it, `ptxas` rebuilds the base from `SR_CgaCtaId` with five uniform instructions before every table load. |
+| `ARU_SHARD_UNROLL` | 4 | Jump rounds per refill round (pruned default 3). With carry, 4 is best; 1, 2, 3 and 6 are slower. |
+
+Step-3 GPU busy time (nsys) on the 72-bit sample at 4 threads, adding one
+switch at a time:
+
+| Build | GPU busy | Speed-up |
+|---|---:|---:|
+| Pruned | 4.46 s | 1.00× |
+| + `ARU_JUMP_NARROW` | 4.20 s | 1.06× |
+| + `ARU_SHARD_CARRY` | 3.72 s | 1.20× |
+| + `ARU_SHARD_SMEM_REG` | 3.49 s | 1.28× |
+| + `ARU_SHARD_UNROLL=4` | 3.38 s | 1.32× |
+
+**Validation with all four switches:**
+- the pruned gate hashes for N=45–52 and the 72-bit sample, with the same
+  sorted cutoff starts;
+- forced whole-batch spot checks (`ARU_FORCE_SPOTCHECK`) on the 72-bit sample;
+- `validate_small.sh` against the exhaustive reference at N=32 and 36 for K=13
+  and 14 (pass the flags with `EXTRA="..."`), and for K=0 with `ARU_SHARD_CARRY`
+  alone;
+- `ARU_JUMP_WIDE=1` with them gives the same hash (512 threads).
+
+K=15 builds for sm_100 (52 registers) but has not run, because the 5070 Ti
+lacks the shared memory. `tools/b200_sweep.sh` has `fast*` variants for the
+B200.
+
 ## Benchmarks (RTX 5070 Ti)
 
-Whole range, one run each on an idle GPU, wall seconds. Pruned times exclude
-the fixed 8.9 s setup, which vanishes on long runs; full walls are in
+Pruned against fast (the pruned build plus the [fast kernel flags](#fast-kernel-flags)),
+both built from the same tree. Whole range, one run each on an idle GPU, wall
+seconds without the fixed 6.6 s setup. Raw data:
+[sweep-fast.txt](benchmark-data/sweep-fast.txt).
+
+| N | Pruned, 4 thr | Fast, 4 thr | Fast, 8 thr | Speed-up | Hash |
+|---|---:|---:|---:|---:|---|
+| 45 | 0.98 | **0.89** | 1.04 | 1.11× | 514C342E |
+| 46 | 1.38 | **1.20** | 1.36 | 1.15× | 1BAC25C4 |
+| 47 | 2.23 | **1.81** | 1.98 | 1.23× | 1B63FBDD |
+| 48 | 3.67 | **2.94** | 3.11 | 1.25× | 7BC63FA5 |
+| 49 | 6.54 | **5.06** | 5.22 | 1.29× | B53548AB |
+| 50 | 12.07 | **9.17** | 9.32 | 1.32× | 4DE73A37 |
+| 51 | 21.57 | **16.57** | 16.74 | 1.30× | 9F9E47A5 |
+| 52 | 40.89 | **31.28** | 31.44 | 1.31× | 4471B1B3 |
+
+![Relative cost per number checked vs N](scaling.svg)
+
+- **The fast kernel is 1.29–1.32× faster from N=49 up.** Below that, fixed
+  per-launch and host costs dilute the gain. Including setup, N=52 takes
+  37.9 s against 47.5 s.
+- **8 threads is no faster than 4.** Even with the faster kernel, 4 host
+  threads keep the 5070 Ti busy.
+- **Each extra bit costs about 1.84×** for both builds (N=49–52). The kernel
+  changes lower the constant, not the growth.
+- The cutoff starts (one at N=51, two at N=52) are the same for both builds.
+
+**72-bit sample** (`benchmark-data/shards72-timing.txt`, 4 threads). The
+pruned and fast rows come from the fresh sweep:
+
+| Build | Wall | GPU busy (nsys) | Hash | Cutoff starts |
+|---|---:|---:|---|---:|
+| Step kernel | 10.5 s | 9.52 s | AE68CF5A | 121,290 |
+| Pruned | 5.0 s + 6.6 s setup | 4.50 s | C6BDAF91 | 118,596 |
+| Fast | 4.0 s + 6.6 s setup | 3.42 s | C6BDAF91 | 118,596 |
+
+The fast kernel cuts GPU time 1.32× on top of pruning. (In the earlier sweep,
+jumps alone gave 1.65× of pruning's 2.10× gain over the step kernel.) Raw data:
+[sweep-45-52.txt](benchmark-data/sweep-45-52.txt) (host pipeline),
+[sweep-step-kernel.txt](benchmark-data/sweep-step-kernel.txt),
+[sweep-pruned.txt](benchmark-data/sweep-pruned.txt),
+[sweep-fast.txt](benchmark-data/sweep-fast.txt). Regenerate the chart with
+`python3 benchmark-data/plot_scaling.py benchmark-data/sweep-step-kernel.txt benchmark-data/sweep-fast.txt > scaling.svg`.
+
+### Earlier builds
+
+An earlier sweep, before the setup was shortened. Whole range, one run each on
+an idle GPU, wall seconds. Pruned times exclude the fixed 8.9 s setup, which vanishes on long runs; full walls are in
 [sweep-pruned.txt](benchmark-data/sweep-pruned.txt). "Original" is team main
 before the GPU and host work (8da6e56). Each build gives the same hash at 1 and
 4 threads.
@@ -86,8 +176,6 @@ before the GPU and host work (8da6e56). Each build gives the same hash at 1 and
 | 51 | **21.7** | 47.3 | — | 54.5 | — | — | 2AB7C94B | 9F9E47A5 |
 | 52 | **41.2** | 88.3 | 86.5 | 103.1 | 208 | 446 | D3DDFAE9 | 4471B1B3 |
 
-![Relative cost per number checked vs N](scaling.svg)
-
 - **Pruned is about 2× faster than the step kernel at 4 threads** (2.04× at
   N=49, 2.09× at N=52, both builds without setup). Including setup, N=52 takes
   50.1 s against 86.5 s, and 208 s for the original six processes.
@@ -97,19 +185,6 @@ before the GPU and host work (8da6e56). Each build gives the same hash at 1 and
   takes 88 s against 41 s with 4, so the CPU tree search is now the limit.
 - The cutoff starts (one at N=51, two at N=52) are the same under both rules
   and replay with `verify_cutoffs.py`.
-
-**72-bit sample** (`benchmark-data/shards72-timing.txt`, 4 threads):
-
-| Build | Wall | GPU busy (nsys) | Hash | Cutoff starts |
-|---|---:|---:|---|---:|
-| Step kernel | 10.5 s | 9.52 s | AE68CF5A | 121,290 |
-| Pruned | 5.0 s + 8.9 s setup | 4.54 s | C6BDAF91 | 118,596 |
-
-Jumps alone give 1.65× of the 2.10× GPU-time gain. Raw data:
-[sweep-45-52.txt](benchmark-data/sweep-45-52.txt) (host pipeline),
-[sweep-step-kernel.txt](benchmark-data/sweep-step-kernel.txt),
-[sweep-pruned.txt](benchmark-data/sweep-pruned.txt). Regenerate the chart with
-`python3 benchmark-data/plot_scaling.py benchmark-data/sweep-45-52.txt benchmark-data/sweep-step-kernel.txt benchmark-data/sweep-pruned.txt > scaling.svg`.
 
 ## Optimizations
 
@@ -128,6 +203,8 @@ Jumps alone give 1.65× of the 2.10× GPU-time gain. Raw data:
   multiply-add, so even steps need no carry. The descent test is a
   branch-free four-word borrow, and 3^a comes from shared memory.
 - **Cutoff test only above 2^90**, where the next round could reach 2^100.
+- **Fast kernel** ([flags](#fast-kernel-flags)): 96-bit jumps below 2^88, no
+  per-prefix warp drain, and the jump table's shared base kept in a register.
 
 ## Short benchmark
 

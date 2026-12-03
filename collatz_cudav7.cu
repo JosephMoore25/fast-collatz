@@ -133,7 +133,9 @@ using u128 = __uint128_t;
 #define ARU_PREIMAGE_MOD 81
 #endif
 #endif
-// ARU_LOOKAHEAD_BITS: B, the lookahead width of step 2 (the paper's B = 24).
+// ARU_LOOKAHEAD_BITS: B, the lookahead width of step 2 (the paper's B = 24), up to 40.
+//   Groups g >= ARU_LOOKAHEAD_WIDE_GROUPS use ARU_LOOKAHEAD_NARROW_BITS instead, since the
+//   high odd-count groups hold few candidates (see lookahead_bits() in prune_tables.cuh).
 // ARU_JUMP_BITS: 0 runs step 3 as odd/even pairs; K > 0 runs it as K-step table jumps.
 // ARU_MERGE_EXITS: with jumps, also stop at jump boundaries when a merge rule applies.
 // ARU_PREIMAGE_MOD: 9 (the paper's mod 9 preimage sieve) or 81.
@@ -149,7 +151,15 @@ using u128 = __uint128_t;
 #ifndef ARU_PREIMAGE_MOD
 #define ARU_PREIMAGE_MOD 9
 #endif
-static_assert(ARU_LOOKAHEAD_BITS >= 16 && ARU_LOOKAHEAD_BITS <= 32);
+#ifndef ARU_LOOKAHEAD_WIDE_GROUPS
+#define ARU_LOOKAHEAD_WIDE_GROUPS 16
+#endif
+#ifndef ARU_LOOKAHEAD_NARROW_BITS
+#define ARU_LOOKAHEAD_NARROW_BITS ARU_LOOKAHEAD_BITS
+#endif
+static_assert(ARU_LOOKAHEAD_BITS >= 16 && ARU_LOOKAHEAD_BITS <= 40);
+static_assert(ARU_LOOKAHEAD_NARROW_BITS >= 16 && ARU_LOOKAHEAD_NARROW_BITS <= ARU_LOOKAHEAD_BITS);
+static_assert(ARU_LOOKAHEAD_WIDE_GROUPS <= 16);
 static_assert(ARU_JUMP_BITS == 0 || (ARU_JUMP_BITS >= 8 && ARU_JUMP_BITS <= 15));
 static_assert(!ARU_MERGE_EXITS || ARU_JUMP_BITS);
 static_assert(ARU_PREIMAGE_MOD == 9 || ARU_PREIMAGE_MOD == 81);
@@ -160,8 +170,8 @@ static_assert(ARU_SHARD_SLOTS > 0 && ARU_SHARD_CUTOFF_CAPACITY > 0);
 const u32 CUTOFFPOWER = 100;
 const u128 LARGENUMBERCUTOFF = (u128)1 << CUTOFFPOWER;
 const u32 U32LARGENUMBERCUTOFF = (u32)1 << (CUTOFFPOWER - 96);
+// The widest lookahead; group g uses lookahead_bits(g) <= STEPSIZEINITIAL.
 const u32 STEPSIZEINITIAL = ARU_LOOKAHEAD_BITS;
-const u32 LOOKAHEAD_MASK = u32((u64(1) << STEPSIZEINITIAL) - 1);
 const u32 PREIMAGE_MOD = ARU_PREIMAGE_MOD;
 const u32 LASTBITS = 10;
 const u32 BATCHSIZE = ARU_BATCHSIZE;
@@ -194,8 +204,8 @@ u128 THREEPOWERS[80]; // Initialised in main()
 
 #define MAXBITSINITIAL (MAXBITS - LASTBITS)
 #define ONETHIRD 2863311531 // Inverse to 3 in the units of Z/(2^32)
+#define ONETHIRD64 0xAAAAAAAAAAAAAAABull // Inverse to 3 in the units of Z/(2^64)
 #define THREEPOWEROFFSET (MAXBITSINITIAL * NUMERATOR / DENOMINATOR + 1)
-#define INITIALBITARRAYSIZE ((size_t(1) << (STEPSIZEINITIAL - 5)) + ((1 << LASTBITS) + 31)/32)
 #define ctzu32 __builtin_ctz
 
 #include "prune_tables.cuh"
@@ -205,10 +215,11 @@ struct ShardPipeline;
 // Lookup tables, written once by main() and precompute(), then read-only and
 // shared by every worker thread.
 struct Tables {
-    // The 16 lookahead bitvectors BV_g, INITIALBITARRAYSIZE words each.
+    // The 16 lookahead bitvectors BV_g, lookahead_words(g) words each, BV_g at
+    // lookahead_offset(g).
     std::vector<u32> lookahead;
-    const u32* bv(u32 g) const { return lookahead.data() + size_t(g) * INITIALBITARRAYSIZE; }
-    std::array<u32, 16> magicnumbers; // Inverses of certain powers of 3
+    const u32* bv(u32 g) const { return lookahead.data() + lookahead_offset(g); }
+    std::array<u64, 16> magicnumbers; // 3^-(THREEPOWEROFFSET + g) mod 2^64
     std::vector<std::vector<u32>> mod9sieve; // PREIMAGE_MOD rows of 2^LASTBITS bits
     std::vector<JumpEntry> jump;              // 2^ARU_JUMP_BITS entries when jumps are on
 };
@@ -308,9 +319,9 @@ int main() {
 
     TABLES.mod9sieve.assign(PREIMAGE_MOD, std::vector<u32>(LASTBITSTEPS));
 
-    u32 magicnumber = 1;
+    u64 magicnumber = 1;
     for (isize i = 1; i < 128; i++) {
-        magicnumber *= ONETHIRD;
+        magicnumber *= ONETHIRD64;
         if (i >= THREEPOWEROFFSET && i - THREEPOWEROFFSET < 16) {
             TABLES.magicnumbers[i - THREEPOWEROFFSET] = magicnumber;
         }
@@ -321,7 +332,7 @@ int main() {
     // The lookahead bitvectors are built on the GPU (precompute) and copied back for
     // the CPU mirror (search2).
     u32* d_flat;
-    CUDA_CHECK(cudaMalloc(&d_flat, 16 * INITIALBITARRAYSIZE * sizeof(u32)));
+    CUDA_CHECK(cudaMalloc(&d_flat, LOOKAHEAD_TOTAL_WORDS * sizeof(u32)));
     precompute(&data, d_flat);
 
     // Put the preimage sieve on the GPU:
@@ -341,8 +352,9 @@ int main() {
     CUDA_CHECK(cudaMemcpy(d_jump, TABLES.jump.data(), TABLES.jump.size() * sizeof(JumpEntry), cudaMemcpyHostToDevice));
     D_JUMP = d_jump;
 #endif
-    fprintf(stderr, "Pruning: lookahead B=%u, jump K=%u, merge exits %d, preimage mod %u.\n",
-            STEPSIZEINITIAL, ARU_JUMP_BITS, ARU_MERGE_EXITS, PREIMAGE_MOD);
+    fprintf(stderr, "Pruning: lookahead B=%u (groups >= %u: B=%u, %.2f GiB), jump K=%u, merge exits %d, "
+            "preimage mod %u.\n", STEPSIZEINITIAL, ARU_LOOKAHEAD_WIDE_GROUPS, ARU_LOOKAHEAD_NARROW_BITS,
+            LOOKAHEAD_TOTAL_WORDS * 4.0 / double(u64(1) << 30), ARU_JUMP_BITS, ARU_MERGE_EXITS, PREIMAGE_MOD);
 
     fprintf(stderr, "Setup seconds = %.6f.\n",
             std::chrono::duration<double>(Clock::now() - setup_start).count());
@@ -569,12 +581,14 @@ void compute_kernel(const u32* ARU_RESTRICT flat,
               // (base0_3 & 0x3FFFF) + (base0_3 >> 18) as well
     redmod9 = redmod9 % 9;
 
-    u32 index = (magic * number0_0) & LOOKAHEAD_MASK;
+    static_assert(ARU_SHARD_WORDS || (ARU_LOOKAHEAD_BITS <= 32 && ARU_LOOKAHEAD_WIDE_GROUPS == 16),
+                  "the legacy kernel indexes the lookahead with 32 bits");
+    u32 index = (magic * number0_0) & u32(lookahead_mask(bigindex));
     u32 offset = index % 32;
 #if ARU_STREAM_MASKS
     SurvivorCursor candidates{
         flatmod9sieve + LASTBITSTEPS * redmod9,
-        flat + INITIALBITARRAYSIZE * bigindex + index / 32,
+        flat + lookahead_offset(bigindex) + index / 32,
         offset,
     };
     const int first = candidates.next();
@@ -587,8 +601,8 @@ void compute_kernel(const u32* ARU_RESTRICT flat,
     for (u32 a = 0; a < LASTBITSTEPS; a++) {
         // Mod 9 Preimage Sieve:
         u32 temp = flatmod9sieve[(1 << (LASTBITS - 5)) * redmod9 + a]
-                 & __funnelshift_r(flat[INITIALBITARRAYSIZE * bigindex + index/32 + a],
-                                   flat[INITIALBITARRAYSIZE * bigindex + index/32 + a + 1], offset);
+                 & __funnelshift_r(flat[lookahead_offset(bigindex) + index/32 + a],
+                                   flat[lookahead_offset(bigindex) + index/32 + a + 1], offset);
 
         u32 revtemp = __brev(temp);
         while (revtemp != 0) {
@@ -808,39 +822,43 @@ void compute_kernel(const u32* ARU_RESTRICT flat,
 
 }
 
-// Check if there is a string of 1's followed by two 0's, starting from position i of upordown.
-// This is for the Odd-Even-Even sieve.
-bool doubleeven(u32 upordown, u64 i) {
-    u32 a = u32(__builtin_ctzll((u64(upordown) >> i) + 1));
-    if (i + a + 2 > STEPSIZEINITIAL) { return false; }
+// Check if there is a string of 1's followed by two 0's, starting from position i of upordown,
+// within the first B steps. This is for the Odd-Even-Even sieve.
+static bool doubleeven(u64 upordown, u64 i, u32 B) {
+    u32 a = u32(__builtin_ctzll((upordown >> i) + 1));
+    if (i + a + 2 > B) { return false; }
     if (((upordown >> (i + a)) & 0b11) == 0) { return true; }
 
     return false;
 }
 
-// The original CPU construction of the lookahead bitvectors, kept as a reference:
-// with COLLATZ_CHECK_PRECOMPUTE set, precompute() compares the GPU tables with it.
+// The original CPU construction of the lookahead bitvectors (a scatter over n0, where the
+// GPU gathers over bit positions), kept as a reference: with COLLATZ_CHECK_PRECOMPUTE set,
+// precompute() compares the GPU tables with it. It takes 2^B steps per group, so use it
+// at small B only.
 static void precompute_cpu_reference(std::vector<u32>& out) {
-    out.assign(16 * INITIALBITARRAYSIZE, 0);
-    const u64 wraparoundcutoff = ((1 << LASTBITS) + 31)/32;
-    const u64 wraparoundadd    = u64(1) << (STEPSIZEINITIAL - 5);
-    const u64 count = u64(1) << STEPSIZEINITIAL;
+    out.assign(LOOKAHEAD_TOTAL_WORDS, 0);
     const u32 nthreads = std::max(1u, std::thread::hardware_concurrency());
-    std::vector<u8> amin(count);
-    auto pass1 = [&](u64 lo, u64 hi) {
-        for (u64 n0 = lo; n0 < hi; n0++) {
-            u32 upordown = 0;
-            u32 n = u32(n0);
-            for (isize i = 0; i < STEPSIZEINITIAL; i++) {
-                if (n % 2 == 0) { n = n + n/2; upordown |= 1u << i; } else { n = n/2 + 1; }
+    auto build = [&](u32 g) {
+        const u32 B = lookahead_bits(g);
+        const u64 wraparoundcutoff = ((1 << LASTBITS) + 31)/32;
+        const u64 wraparoundadd    = u64(1) << (B - 5);
+        const u64 count = u64(1) << B;
+        const u64 magic = TABLES.magicnumbers[g];
+        u32* bv = out.data() + lookahead_offset(g);
+        for (u64 n0 = 0; n0 < count; n0++) {
+            u64 upordown = 0;
+            u64 n = n0;
+            for (u32 i = 0; i < B; i++) {
+                if (n % 2 == 0) { n = n + n/2; upordown |= u64(1) << i; } else { n = n/2 + 1; }
             }
             i32 curval = 0, maxval = 0;
             u32 numevens = 0;
             bool seen_odd = false;
-            for (u32 i = 0; i < STEPSIZEINITIAL; i++) {
-                if ((upordown & (1u << i)) != 0) {
+            for (u32 i = 0; i < B; i++) {
+                if ((upordown >> i) & 1) {
                     if (curval + (i32)NUMERATOR > maxval) {
-                        if (doubleeven(upordown, i) == true) { maxval = curval + NUMERATOR; }
+                        if (doubleeven(upordown, i, B) == true) { maxval = curval + NUMERATOR; }
                     }
                     curval -= (DENOMINATOR - NUMERATOR);
                     numevens = 0;
@@ -856,53 +874,30 @@ static void precompute_cpu_reference(std::vector<u32>& out) {
                 }
                 if (curval > maxval) { maxval = curval; }
             }
-            u8 m = 16;
-            for (u32 g = 0; g < 16; g++) { if (maxval <= lookahead_cutoff(g)) { m = g; break; } }
-            amin[n0] = m;
-        }
-    };
-    auto pass2 = [&](u32 g) {
-        const u32 magic = TABLES.magicnumbers[g];
-        u32* bv = out.data() + size_t(g) * INITIALBITARRAYSIZE;
-        for (u64 n0 = 0; n0 < count; n0++) {
-            if (amin[n0] > g) { continue; }
-            u64 index = (u32(n0) * magic) & LOOKAHEAD_MASK;
+            if (maxval > lookahead_cutoff(g)) { continue; }
+            const u64 index = (n0 * magic) & (count - 1);
             bv[index/32] |= (u32)1 << (index % 32);
             if (index/32 < wraparoundcutoff) { bv[index/32 + wraparoundadd] |= (u32)1 << (index % 32); }
         }
     };
-    {
-        std::vector<std::thread> ts;
-        const u64 chunk = (count + nthreads - 1) / nthreads;
-        for (u32 t = 0; t < nthreads; t++)
-            ts.emplace_back(pass1, t * chunk, std::min<u64>((t + 1) * chunk, count));
-        for (auto& t : ts) t.join();
-    }
-    {
-        std::vector<std::thread> ts;
-        std::atomic<u32> next{0};
-        for (u32 t = 0; t < std::min(nthreads, 16u); t++)
-            ts.emplace_back([&] { for (u32 g; (g = next.fetch_add(1)) < 16; ) pass2(g); });
-        for (auto& t : ts) t.join();
-    }
+    std::vector<std::thread> ts;
+    std::atomic<u32> next{0};
+    for (u32 t = 0; t < std::min(nthreads, 16u); t++)
+        ts.emplace_back([&] { for (u32 g; (g = next.fetch_add(1)) < 16; ) build(g); });
+    for (auto& t : ts) t.join();
 }
 
 void precompute(PrecomputedData* data, u32* d_flat) {
     (void)data;
-    // Lookahead bitvectors on the GPU, then a host copy for search2.
-    const u64 count = u64(1) << STEPSIZEINITIAL;
-    u8* d_amin;
-    CUDA_CHECK(cudaMalloc(&d_amin, count));
-    lookahead_amin_kernel<<<u32((count + 255) / 256), 256>>>(d_amin);
-    CUDA_CHECK(cudaGetLastError());
+    // Lookahead bitvectors on the GPU, one group at a time, then a host copy for search2.
     for (u32 g = 0; g < 16; g++) {
-        lookahead_bits_kernel<<<u32((INITIALBITARRAYSIZE + 255) / 256), 256>>>(
-            d_amin, d_flat, g, u32(THREEPOWERS[THREEPOWEROFFSET + g]));
+        const u64 words = lookahead_words(g);
+        lookahead_bits_kernel<<<u32((words + 255) / 256), 256>>>(
+            d_flat + lookahead_offset(g), g, u64(THREEPOWERS[THREEPOWEROFFSET + g]));
         CUDA_CHECK(cudaGetLastError());
     }
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaFree(d_amin));
-    TABLES.lookahead.resize(16 * INITIALBITARRAYSIZE);
+    TABLES.lookahead.resize(LOOKAHEAD_TOTAL_WORDS);
     CUDA_CHECK(cudaMemcpy(TABLES.lookahead.data(), d_flat, TABLES.lookahead.size() * sizeof(u32),
                           cudaMemcpyDeviceToHost));
     const char* check = std::getenv("COLLATZ_CHECK_PRECOMPUTE");
@@ -1070,7 +1065,7 @@ u64 launchkernel(PrecomputedData* data,
 #if ARU_SHARD_WORDS
     return submit_shard_batch(data, bigindex, d_flat, d_flatmod9sieve, threepower);
 #else
-    u32 magic = TABLES.magicnumbers[bigindex];
+    u32 magic = u32(TABLES.magicnumbers[bigindex]);
     u128 threepowervalue = THREEPOWERS[threepower];
 
     const u32 n = data->bigpairvector2[bigindex].size();
@@ -1180,9 +1175,8 @@ u32 search2(u128 base, u32 threepower, u128 number, PrecomputedData* data, u32 b
     for (isize a = 0; a < LASTBITSTEPS; a++) {
         u32 temp = TABLES.mod9sieve[redmod9][a];
         if (bigindex < 16) {
-            u32 magic = TABLES.magicnumbers[bigindex];
-            u32 index = (magic * (u32)number) & LOOKAHEAD_MASK;
-            u32 offset = index % 32;
+            const u64 index = (TABLES.magicnumbers[bigindex] * u64(number)) & lookahead_mask(bigindex);
+            const u32 offset = index % 32;
             const u32* bv = TABLES.bv(bigindex);
             if (offset == 0) {
                 temp &= bv[index/32 + a];

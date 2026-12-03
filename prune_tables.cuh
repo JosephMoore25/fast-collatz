@@ -6,9 +6,28 @@
 // Step 2 lookahead bitvectors BV_g (paper section 4), built on the GPU so that
 // B > 24 is practical. lookahead_maxval is dip'_B / dip_B of Definition 4.3 in
 // units of 306k - 485f, for the low B bits of m + 1 (the record's "number").
-// It is the same computation as the original CPU precompute (pass 1), which is
-// kept below as precompute_cpu_reference() and compared bit for bit when
-// COLLATZ_CHECK_PRECOMPUTE is set.
+// It is the same computation as the original CPU precompute, which is kept as
+// precompute_cpu_reference() and compared bit for bit when COLLATZ_CHECK_PRECOMPUTE
+// is set.
+//
+// Group g (odd count THREEPOWEROFFSET + g at depth MAXBITSINITIAL) looks B_g =
+// lookahead_bits(g) steps ahead. BV_g has 2^(B_g - 5) words plus LASTBITSTEPS words
+// that repeat its first words, and the 16 bitvectors are stored one after another.
+// Memory is about 2^(B+1) bytes for 16 groups of width B: 8 GiB at B = 32, 128 GiB at 36.
+
+__host__ __device__ constexpr u32 lookahead_bits(u32 g) {
+    return g < ARU_LOOKAHEAD_WIDE_GROUPS ? ARU_LOOKAHEAD_BITS : ARU_LOOKAHEAD_NARROW_BITS;
+}
+__host__ __device__ constexpr u64 lookahead_mask(u32 g) { return (u64(1) << lookahead_bits(g)) - 1; }
+__host__ __device__ constexpr u64 lookahead_words(u32 g) {
+    return (u64(1) << (lookahead_bits(g) - 5)) + LASTBITSTEPS;
+}
+__host__ __device__ constexpr u64 lookahead_offset(u32 g) { // words before BV_g
+    constexpr u32 wide = ARU_LOOKAHEAD_WIDE_GROUPS;
+    return u64(g < wide ? g : wide) * lookahead_words(0)
+         + u64(g > wide ? g - wide : 0) * lookahead_words(15);
+}
+constexpr u64 LOOKAHEAD_TOTAL_WORDS = lookahead_offset(16);
 
 __host__ __device__ inline u32 ctz64_hd(u64 x) { // x != 0
 #ifdef __CUDA_ARCH__
@@ -18,27 +37,28 @@ __host__ __device__ inline u32 ctz64_hd(u64 x) { // x != 0
 #endif
 }
 
-__host__ __device__ inline bool lookahead_doubleeven(u64 upordown, u32 i) {
+__host__ __device__ inline bool lookahead_doubleeven(u64 upordown, u32 i, u32 B) {
     const u32 a = ctz64_hd((upordown >> i) + 1);
-    if (i + a + 2 > STEPSIZEINITIAL) return false;
+    if (i + a + 2 > B) return false;
     return ((upordown >> (i + a)) & 0b11) == 0;
 }
 
-__host__ __device__ inline i32 lookahead_maxval(u64 n0) {
+// n0 < 2^B with B <= 40: the simulated values stay below 2^B (3/2)^B + 2 < 2^64.
+__host__ __device__ inline i32 lookahead_maxval(u64 n0, u32 B) {
     // Parities of the next B steps. The arithmetic is on m + 1: m odd <=> m + 1 even.
     u64 upordown = 0;
     u64 n = n0;
-    for (u32 i = 0; i < STEPSIZEINITIAL; i++) {
+    for (u32 i = 0; i < B; i++) {
         if (n % 2 == 0) { n = n + n / 2; upordown |= u64(1) << i; }
         else { n = n / 2 + 1; }
     }
     i32 curval = 0, maxval = 0;
     u32 numevens = 0;
     bool seen_odd = false;
-    for (u32 i = 0; i < STEPSIZEINITIAL; i++) {
+    for (u32 i = 0; i < B; i++) {
         if ((upordown >> i) & 1) {
             // Odd-Even-Even: odd steps from here, then two even steps (Lemma 2.9).
-            if (curval + (i32)NUMERATOR > maxval && lookahead_doubleeven(upordown, i))
+            if (curval + (i32)NUMERATOR > maxval && lookahead_doubleeven(upordown, i, B))
                 maxval = curval + NUMERATOR;
             curval -= (DENOMINATOR - NUMERATOR);
             numevens = 0;
@@ -59,29 +79,22 @@ __host__ __device__ inline i32 lookahead_cutoff(u32 group) {
     return i32(DENOMINATOR * THREEPOWEROFFSET) - i32(NUMERATOR * MAXBITSINITIAL) + i32(group * DENOMINATOR);
 }
 
-// amin[n0] = the smallest group g whose BV_g keeps n0 (16 if none).
-__global__ void lookahead_amin_kernel(u8* amin) {
-    const u64 n0 = u64(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (n0 >> STEPSIZEINITIAL) return;
-    const i32 maxval = lookahead_maxval(n0);
-    u8 m = 16;
-    for (u32 g = 0; g < 16; g++) { if (maxval <= lookahead_cutoff(g)) { m = u8(g); break; } }
-    amin[n0] = m;
-}
-
-// Bit idx of BV_g is n0 = idx * 3^f mod 2^B (the inverse of index = n0 * magic), so
-// that the 2^A suffixes of one prefix are adjacent. The last 32 words repeat the first.
-__global__ void lookahead_bits_kernel(const u8* amin, u32* bv, u32 group, u32 power3) {
+// Bit idx of BV_g is n0 = idx * 3^f mod 2^B (the inverse of index = n0 * magic), so that
+// the 2^A suffixes of one prefix are adjacent; it is set when BV_g keeps n0. Each word
+// recomputes maxval for its 32 n0 instead of reading a 2^B-byte table of them, so the
+// build needs no memory beyond the bitvectors (16 maxvals per n0 in all; fine at B <= 40).
+__global__ void lookahead_bits_kernel(u32* bv, u32 group, u64 power3) {
+    const u32 B = lookahead_bits(group);
     const u64 word = u64(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (word >= INITIALBITARRAYSIZE) return;
-    const u64 w = word & ((u64(1) << (STEPSIZEINITIAL - 5)) - 1);
+    if (word >= lookahead_words(group)) return;
+    const u64 w = word & ((u64(1) << (B - 5)) - 1);
+    const i32 cutoff = lookahead_cutoff(group);
     u32 bits = 0;
     for (u32 j = 0; j < 32; j++) {
-        const u32 idx = u32(w * 32 + j);
-        const u32 n0 = (idx * power3) & LOOKAHEAD_MASK;
-        if (amin[n0] <= group) bits |= 1u << j;
+        const u64 n0 = ((w * 32 + j) * power3) & lookahead_mask(group);
+        if (lookahead_maxval(n0, B) <= cutoff) bits |= 1u << j;
     }
-    bv[size_t(group) * INITIALBITARRAYSIZE + word] = bits;
+    bv[word] = bits;
 }
 
 // ---------------------------------------------------------------------------

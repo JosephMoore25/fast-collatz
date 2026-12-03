@@ -1,0 +1,41 @@
+# Pruned build (-DARU_PRUNED=1) with and without the fast kernel flags
+# (-DARU_JUMP_NARROW=1 -DARU_SHARD_CARRY=1 -DARU_SHARD_SMEM_REG=1 -DARU_SHARD_UNROLL=4),
+# both built from the tree this file was committed with (on top of 1bb3b9c), RTX 5070 Ti,
+# sm_120, guarded idle GPU (no contaminated runs), one run each, 3 Dec 2026.
+# Whole range ("3 2 2 9 1 0") unless noted; one process with COLLATZ_THREADS=T.
+# WALL from /usr/bin/time; SETUP is the program's "Setup seconds" (B=32 bitvector build
+# and host copy), included in WALL. Hashes match the pruned gates in the README; the
+# cutoff starts are the same for every build at N=51, 52 and on the 72-bit sample
+# (sorted cmp, 118,596 starts). T=8 is no faster than T=4: the GPU is the limit.
+# N=45 T=8 pruned and N=45 T=1 fast come from a longer sweep that was cut short.
+N=45 T=4 pruned rc=0 Complete hash = 514C342E WALL 7.70 SETUP 6.721510 cutoffs=0
+N=45 T=4 fast rc=0 Complete hash = 514C342E WALL 7.48 SETUP 6.594998 cutoffs=0
+N=45 T=8 pruned rc=0 Complete hash = 514C342E WALL 7.76 SETUP 6.629669 cutoffs=0
+N=45 T=8 fast rc=0 Complete hash = 514C342E WALL 7.65 SETUP 6.611562 cutoffs=0
+N=45 T=1 fast rc=0 Complete hash = 514C342E WALL 8.10 SETUP 6.619305 cutoffs=0
+N=46 T=4 pruned rc=0 Complete hash = 1BAC25C4 WALL 8.05 SETUP 6.667149 cutoffs=0
+N=46 T=4 fast rc=0 Complete hash = 1BAC25C4 WALL 7.90 SETUP 6.698069 cutoffs=0
+N=46 T=8 fast rc=0 Complete hash = 1BAC25C4 WALL 7.96 SETUP 6.604920 cutoffs=0
+N=47 T=4 pruned rc=0 Complete hash = 1B63FBDD WALL 8.82 SETUP 6.593276 cutoffs=0
+N=47 T=4 fast rc=0 Complete hash = 1B63FBDD WALL 8.44 SETUP 6.627429 cutoffs=0
+N=47 T=8 fast rc=0 Complete hash = 1B63FBDD WALL 8.65 SETUP 6.670560 cutoffs=0
+N=48 T=4 pruned rc=0 Complete hash = 7BC63FA5 WALL 10.35 SETUP 6.678142 cutoffs=0
+N=48 T=4 fast rc=0 Complete hash = 7BC63FA5 WALL 9.61 SETUP 6.669694 cutoffs=0
+N=48 T=8 fast rc=0 Complete hash = 7BC63FA5 WALL 9.72 SETUP 6.611909 cutoffs=0
+N=49 T=4 pruned rc=0 Complete hash = B53548AB WALL 13.15 SETUP 6.607984 cutoffs=0
+N=49 T=4 fast rc=0 Complete hash = B53548AB WALL 11.68 SETUP 6.620981 cutoffs=0
+N=49 T=8 fast rc=0 Complete hash = B53548AB WALL 11.85 SETUP 6.625707 cutoffs=0
+N=50 T=4 pruned rc=0 Complete hash = 4DE73A37 WALL 18.68 SETUP 6.610015 cutoffs=0
+N=50 T=4 fast rc=0 Complete hash = 4DE73A37 WALL 15.83 SETUP 6.663350 cutoffs=0
+N=50 T=8 fast rc=0 Complete hash = 4DE73A37 WALL 15.94 SETUP 6.620041 cutoffs=0
+N=51 T=4 pruned rc=0 Complete hash = 9F9E47A5 WALL 28.18 SETUP 6.608924 cutoffs=1
+N=51 T=4 fast rc=0 Complete hash = 9F9E47A5 WALL 23.20 SETUP 6.626847 cutoffs=1
+N=51 T=8 fast rc=0 Complete hash = 9F9E47A5 WALL 23.36 SETUP 6.621322 cutoffs=1
+N=52 T=4 pruned rc=0 Complete hash = 4471B1B3 WALL 47.54 SETUP 6.645269 cutoffs=2
+N=52 T=4 fast rc=0 Complete hash = 4471B1B3 WALL 37.91 SETUP 6.626762 cutoffs=2
+N=52 T=8 fast rc=0 Complete hash = 4471B1B3 WALL 38.07 SETUP 6.626985 cutoffs=2
+N=72sample T=4 pruned rc=0 Complete hash = C6BDAF91 WALL 11.65 SETUP 6.635572 cutoffs=118596
+N=72sample T=4 fast rc=0 Complete hash = C6BDAF91 WALL 10.57 SETUP 6.623599 cutoffs=118596
+N=72sample T=8 fast rc=0 Complete hash = C6BDAF91 WALL 10.72 SETUP 6.633738 cutoffs=118596
+# nsys 72sample T=4 pruned: kernels 1376, kernel sum 5.80s, busy 4.50s of 4.56s 0 contaminated
+# nsys 72sample T=4 fast: kernels 1377, kernel sum 4.40s, busy 3.42s of 3.48s 0 contaminated

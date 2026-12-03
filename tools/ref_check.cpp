@@ -8,10 +8,11 @@
 // computed and its path is shown to reach the value the exit was taken at.
 //
 //   g++ -O2 -std=c++17 -pthread -o ref_check tools/ref_check.cpp
-//   ./ref_check N [B=24] [K=0] [MERGE=K?1:0] [MOD=9] [THREADS=8]
+//   ./ref_check N [B=24] [K=0] [MERGE=K?1:0] [MOD=9] [THREADS=8] [WIDE=16] [NARROW=B]
 // matches  echo "3 2 2 9 1 0" | ./c<N>  built with
 //   -DARU_MAXBITS=N -DARU_LOOKAHEAD_BITS=B -DARU_JUMP_BITS=K -DARU_MERGE_EXITS=MERGE
-//   -DARU_PREIMAGE_MOD=MOD
+//   -DARU_PREIMAGE_MOD=MOD -DARU_LOOKAHEAD_WIDE_GROUPS=WIDE -DARU_LOOKAHEAD_NARROW_BITS=NARROW
+// (groups g < WIDE look B steps ahead, the others NARROW steps).
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -22,7 +23,7 @@
 #include <algorithm>
 using u32 = uint32_t; using u64 = uint64_t; using u128 = unsigned __int128;
 
-static int N, B, K, MERGE, MOD, MBI, TPO;
+static int N, B, K, MERGE, MOD, MBI, TPO, WIDE, NARROW;
 constexpr int NUM = 306, DEN = 485; // 485/306 > log2(3)
 constexpr int CUTOFF_BITS = 100, GUARD_BITS = 90, A_CAP = 8, B_CAP = 31;
 
@@ -33,7 +34,7 @@ static inline int trailing_zeros(u128 x) { int t = 0; while (!(x & 1)) { x >>= 1
 // The paper's dip_B (Definition 4.3) in units of 306k - 485f, over the B steps after m,
 // with the program's conventions: Path-Merging needs an odd step inside the window, and
 // the Odd-Even-Even pattern must end inside the window.
-static int dip(u128 m) {
+static int dip(u128 m, int B) {
     std::vector<int> odd(B + 1);
     for (int i = 1; i <= B; i++) { odd[i] = int(m & 1); m = T(m); }
     std::vector<int> cur(B + 1, 0);
@@ -147,7 +148,7 @@ static void check_start(u64 n, Result& r) {
     const int g = int(f) - TPO;
     if (g < 16) {
         const int cutoff = DEN * TPO - NUM * MBI + DEN * g;
-        if (dip(v) > cutoff) return;
+        if (dip(v, g < WIDE ? B : NARROW) > cutoff) return;
     } else {
         r.cpu_leaves++;
     }
@@ -163,7 +164,9 @@ int main(int argc, char** argv) {
     MERGE = argc > 4 ? atoi(argv[4]) : (K ? 1 : 0);
     MOD = argc > 5 ? atoi(argv[5]) : 9;
     const int threads = argc > 6 ? atoi(argv[6]) : 8;
-    if (N < 20 || N > 44 || B < 16 || B > 32 || K < 0 || K > 15 || (MERGE && !K) || (MOD != 9 && MOD != 81)) {
+    WIDE = argc > 7 ? atoi(argv[7]) : 16;
+    NARROW = argc > 8 ? atoi(argv[8]) : B;
+    if (N < 20 || N > 44 || B < 16 || B > 40 || NARROW < 16 || NARROW > B || WIDE < 0 || WIDE > 16 || K < 0 || K > 15 || (MERGE && !K) || (MOD != 9 && MOD != 81)) {
         fprintf(stderr, "bad arguments\n"); return 1;
     }
     MBI = N - 10;
@@ -187,10 +190,10 @@ int main(int argc, char** argv) {
     }
     std::sort(all.cutoffs.begin(), all.cutoffs.end());
     for (u128 s : all.cutoffs) printf("%llX%016llX\n", (unsigned long long)(u64)(s >> 64), (unsigned long long)(u64)s);
-    fprintf(stderr, "N=%d B=%d K=%d merge=%d mod=%d: starts %llu, leaves %llu (%llu without lookahead), "
+    fprintf(stderr, "N=%d B=%d (groups >= %d: %d) K=%d merge=%d mod=%d: starts %llu, leaves %llu (%llu without lookahead), "
                     "candidates %llu, rounds %.3f per candidate, exits descent %llu / 8 mod 9 %llu / OEE %llu, "
                     "cutoffs %zu\nComplete hash = %X.\n",
-            N, B, K, MERGE, MOD, (unsigned long long)all.starts, (unsigned long long)all.leaves,
+            N, B, WIDE, NARROW, K, MERGE, MOD, (unsigned long long)all.starts, (unsigned long long)all.leaves,
             (unsigned long long)all.cpu_leaves, (unsigned long long)all.candidates,
             all.candidates ? double(all.rounds) / all.candidates : 0.0, (unsigned long long)all.exit_descent,
             (unsigned long long)all.exit_j2, (unsigned long long)all.exit_oee, all.cutoffs.size(), all.hash);
