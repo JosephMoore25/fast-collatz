@@ -1,17 +1,29 @@
 # Pruned build (-DARU_PRUNED=1: jumps K=13, merge exits, lookahead B=32, mod 81),
 # RTX 5070 Ti, sm_120, guarded idle GPU, one run each, 3 Dec 2026 03:42-03:47.
+# N=46-48, 50, 51 added at about 04:00 from the same committed tree (ab307f8).
 # Whole range ("3 2 2 9 1 0") unless noted; one process with COLLATZ_THREADS=T.
 # SETUP is the program's "Setup seconds" (B=32 bitvector build + 8 GiB host copy),
 # included in WALL. The old-rules rebuild of the same tree (o45) is the control.
 # N=52: the two cutoff starts are the same as the old rules' (sorted cmp).
 # 72-bit sample (shards72-timing.txt): 118,596 cutoff starts; audit in README.
 # nsys, 72-bit sample, T=4: GPU busy 4.54 s (old rules 9.52 s).
+# N=51: the one cutoff start is the same as the old rules' and replays with verify_cutoffs.py.
 N=45 T=4 old rc=0 Complete hash = 67ADD238 WALL 1.63 SETUP 0.28 cutoffs=0
-N=45 T=1 pruned rc=0 Complete hash = 514C342E WALL 10.37 SETUP 8.90 cutoffs=0
 N=45 T=4 pruned rc=0 Complete hash = 514C342E WALL 9.95 SETUP 8.96 cutoffs=0
-N=49 T=1 pruned rc=0 Complete hash = B53548AB WALL 22.46 SETUP 8.91 cutoffs=0
+N=45 T=1 pruned rc=0 Complete hash = 514C342E WALL 10.37 SETUP 8.90 cutoffs=0
+N=46 T=4 pruned rc=0 Complete hash = 1BAC25C4 WALL 10.32 SETUP 8.92 cutoffs=0
+N=46 T=1 pruned rc=0 Complete hash = 1BAC25C4 WALL 11.35 SETUP 8.94 cutoffs=0
+N=47 T=4 pruned rc=0 Complete hash = 1B63FBDD WALL 11.19 SETUP 8.92 cutoffs=0
+N=47 T=1 pruned rc=0 Complete hash = 1B63FBDD WALL 13.09 SETUP 8.97 cutoffs=0
+N=48 T=4 pruned rc=0 Complete hash = 7BC63FA5 WALL 12.67 SETUP 8.97 cutoffs=0
+N=48 T=1 pruned rc=0 Complete hash = 7BC63FA5 WALL 16.36 SETUP 8.93 cutoffs=0
 N=49 T=4 pruned rc=0 Complete hash = B53548AB WALL 15.48 SETUP 8.91 cutoffs=0
-N=52 T=1 pruned rc=0 Complete hash = 4471B1B3 WALL 97.20 SETUP 8.92 cutoffs=2
+N=49 T=1 pruned rc=0 Complete hash = B53548AB WALL 22.46 SETUP 8.91 cutoffs=0
+N=50 T=4 pruned rc=0 Complete hash = 4DE73A37 WALL 21.05 SETUP 8.91 cutoffs=0
+N=50 T=1 pruned rc=0 Complete hash = 4DE73A37 WALL 34.09 SETUP 8.94 cutoffs=0
+N=51 T=4 pruned rc=0 Complete hash = 9F9E47A5 WALL 30.64 SETUP 8.92 cutoffs=1
+N=51 T=1 pruned rc=0 Complete hash = 9F9E47A5 WALL 56.16 SETUP 8.91 cutoffs=1
 N=52 T=4 pruned rc=0 Complete hash = 4471B1B3 WALL 50.10 SETUP 8.91 cutoffs=2
-N=72sample T=1 pruned rc=0 Complete hash = C6BDAF91 WALL 18.63 SETUP 8.86 cutoffs=118596
+N=52 T=1 pruned rc=0 Complete hash = 4471B1B3 WALL 97.20 SETUP 8.92 cutoffs=2
 N=72sample T=4 pruned rc=0 Complete hash = C6BDAF91 WALL 13.90 SETUP 8.88 cutoffs=118596
+N=72sample T=1 pruned rc=0 Complete hash = C6BDAF91 WALL 18.63 SETUP 8.86 cutoffs=118596

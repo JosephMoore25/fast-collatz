@@ -110,34 +110,59 @@ Joseph decides otherwise; a build without `ARU_PRUNED` still reproduces them
 | Run | Old rules hash | Pruned hash | Cutoff starts, old → pruned |
 |---|---|---|---|
 | N=45 | 67ADD238 | 514C342E | 0 → 0 |
+| N=46 | 3351AA47 | 1BAC25C4 | 0 → 0 |
+| N=47 | 8B8E4CD6 | 1B63FBDD | 0 → 0 |
+| N=48 | DA4CEAAF | 7BC63FA5 | 0 → 0 |
 | N=49 | F1C5814E | B53548AB | 0 → 0 |
+| N=50 | 9B4A1985 | 4DE73A37 | 0 → 0 |
+| N=51 | 2AB7C94B | 9F9E47A5 | 1 → 1 (the same start) |
 | N=52 | D3DDFAE9 | 4471B1B3 | 2 → 2 (the same starts) |
 | 72-bit sample `benchmark-data/shards72-timing.txt` | AE68CF5A | C6BDAF91 | 121,290 → 118,596 (audited above) |
 
 Times, whole range or 72-bit sample, one run each on an idle GPU, in seconds.
-"Old" is the step-kernel build (default rules). Setup is 8.9 s for the pruned
-build at B=32 (bitvector build and an 8 GiB host copy) and 0.3 s for the old
-build. It is fixed per process, so the speedup column subtracts it from both;
-on a long run it vanishes.
+"Old" is the step-kernel build (default rules) where it was measured; rows
+marked † compare with the host-pipeline build from before the step kernel,
+because the step kernel was not run at those N. That baseline took about
+1.18× as long as the step kernel (N=49 and 52, 4 threads), so divide the †
+speedups by about 1.18 to compare them with the others. Setup is 8.9 s
+for the pruned build at B=32 (bitvector build and an 8 GiB host copy) and
+0.3 s for the old builds. It is fixed per process, so the speedup column
+subtracts it from both; on a long run it vanishes.
 
 | Run | Threads | Old wall | Pruned wall | Pruned wall − setup | Speedup, excluding setup |
 |---|---:|---:|---:|---:|---:|
 | N=45 | 4 | 1.83 | 9.95 | 0.99 | 1.57× |
 | N=45 | 1 | 2.05 | 10.37 | 1.47 | 1.20× |
+| N=46 | 4 | 3.18 † | 10.32 | 1.40 | 2.07× † |
+| N=46 | 1 | 3.21 † | 11.35 | 2.41 | 1.22× † |
+| N=47 | 4 | 5.16 † | 11.19 | 2.27 | 2.15× † |
+| N=47 | 1 | 5.31 † | 13.09 | 4.12 | 1.22× † |
+| N=48 | 4 | 8.82 † | 12.67 | 3.70 | 2.31× † |
+| N=48 | 1 | 9.33 † | 16.36 | 7.43 | 1.22× † |
 | N=49 | 4 | 13.67 | 15.48 | 6.57 | 2.04× |
 | N=49 | 1 | 15.60 | 22.46 | 13.55 | 1.13× |
+| N=50 | 4 | 29.65 † | 21.05 | 12.14 | 2.42× † |
+| N=50 | 1 | 31.20 † | 34.09 | 25.15 | 1.23× † |
+| N=51 | 4 | 54.46 † | 30.64 | 21.72 | 2.49× † |
+| N=51 | 1 | 57.91 † | 56.16 | 47.25 | 1.22× † |
 | N=52 | 4 | 86.48 | **50.10** | 41.19 | **2.09×** |
-| N=52 | 1 | — | 97.20 | 88.28 | — |
+| N=52 | 1 | 110.50 † | 97.20 | 88.28 | 1.25× † |
 | 72-bit sample | 4 | 10.46 | 13.90 | 5.02 | 2.03× |
 | 72-bit sample | 1 | 11.62 | 18.63 | 9.77 | 1.16× |
 
-- **At 4 threads the pruned build is about 2× faster** once setup is excluded,
-  matching the GPU busy time on the 72-bit sample (9.52 s → 4.54 s).
+- **At 4 threads the pruned build is about 2× faster than the step kernel**
+  once setup is excluded (2.04× at N=49, 2.09× at N=52, 2.03× on the 72-bit
+  sample). This matches the GPU busy time on the 72-bit sample
+  (9.52 s → 4.54 s).
+- **Growth per bit is unchanged** at about 1.85×: the pruned 4-thread times
+  excluding setup go 6.57, 12.14, 21.72, 41.19 s from N=49 to 52. Pruning
+  lowers the constant, not the exponent.
 - **At 1 thread the CPU tree search is the limit,** so the gain is only
-  1.1–1.2×. N=52 takes 97.2 s at 1 thread against 50.1 s at 4. The old build
-  was not run at N=52 with 1 thread; the host pipeline before the step kernel
-  took 110.5 s.
-- **Not yet measured with the pruned build:** N=46–48, 50 and 51, and an nsys
+  1.1–1.25×. N=52 takes 97.2 s at 1 thread against 50.1 s at 4.
+- **Every pruned run gives the same hash at 1 and 4 threads.** The cutoff
+  starts at N=51 and 52 are the same as under the old rules and replay with
+  `verify_cutoffs.py`.
+- **Not yet measured:** the old step-kernel build at the † points, and an nsys
   busy time at N=52.
 - Raw results: [benchmark-data/sweep-pruned.txt](benchmark-data/sweep-pruned.txt).
 
