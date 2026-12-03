@@ -93,13 +93,6 @@ u64 launchkernel(PrecomputedData* data, u32 bigindex, u32* d_flat,
                  u32* d_flatmod9sieve, u32 threepower);
 
 int main() {
-    std::string line;
-    std::getline(std::cin, line);
-
-    std::istringstream iss(line);
-    u64 arg1, arg2, arg3, arg4, arg5, arg6;
-    iss >> arg1 >> arg2 >> arg3 >> arg4 >> arg5 >> arg6;
-
     // We initialise THREEPOWERS. There is probably a way to do it at compile time.
     u128 a = 1; THREEPOWERS[0] = a;
     for (isize i = 1; i < 80; i++) { a *= 3; THREEPOWERS[i] = a; }
@@ -170,8 +163,16 @@ int main() {
     // Copy ONCE
     cudaMemcpy(d_flatmod9sieve, flatmod9sieve.data(), flatmod9sieve.size() * sizeof(u32), cudaMemcpyHostToDevice);
 
-    // Do search1(3, 2, 2, 9, 1, 0) for initial one.
-    u64 numcases = search1((u128)arg1, (u32)arg2, (u32)arg3, (u128)arg4, (u32)arg5, (u32)arg6, &data, d_flat, d_flatmod9sieve);
+    // Do search1(3, 2, 2, 9, 1, 0) for initial one. Each input line is one case;
+    // several lines (e.g. a share of cases_tiny) can be processed by one process.
+    u64 numcases = 0;
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        std::istringstream iss(line);
+        u64 arg1, arg2, arg3, arg4, arg5, arg6;
+        if (!(iss >> arg1 >> arg2 >> arg3 >> arg4 >> arg5 >> arg6)) { continue; }
+        numcases += search1((u128)arg1, (u32)arg2, (u32)arg3, (u128)arg4, (u32)arg5, (u32)arg6, &data, d_flat, d_flatmod9sieve);
+    }
 
     // Finally we do the remaining cases.
     for (isize a = 0; a < 16; a++) {
@@ -632,6 +633,7 @@ u64 launchkernel(PrecomputedData* data,
         }
         if (hash != hash2) {
             fprintf(stderr, "Spot check failed\n");
+            exit(EXIT_FAILURE);
         }
         data->spot_check_count += 1;
     }
