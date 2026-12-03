@@ -30,6 +30,16 @@ split into subtrees 8 levels below its depth (depth 22 for the whole range;
 `COLLATZ_SPLITDEPTH` overrides it). Per-case reports (`ARU_CASE_REPORT`) and
 4-word records need one thread.
 
+**Host threads per GPU.** The host's tree search has to keep up with the GPU.
+For the 72-bit sample it takes about 9.4 s of one Ryzen 9800X3D core, against
+3.4 s of GPU time on the 5070 Ti with the fast kernel. So a 5070 Ti needs about
+3 such cores, and a B200 more. With too few threads the GPU sits partly idle:
+with 4 threads per B200, utilisation hovered around 70% and fluctuated. More
+threads per process (and so more cores per GPU) brought it back to 100%. To
+check whether a machine has enough cores, compare a normal run with a
+host-only build ([below](#gpu-tree-expansion-aru_gpu_expand)). If cores run
+short, use `ARU_GPU_EXPAND`.
+
 ## Pruned build (`ARU_PRUNED=1`)
 
 `ARU_PRUNED=1` turns on four changes, each behind its own switch. Every rule
@@ -110,6 +120,78 @@ switch at a time:
 K=15 builds for sm_100 (52 registers) but has not run, because the 5070 Ti
 lacks the shared memory. `tools/b200_sweep.sh` has `fast*` variants for the
 B200.
+
+## GPU tree expansion (`ARU_GPU_EXPAND`)
+
+`-DARU_GPU_EXPAND=10` (with `ARU_SHARD_CARRY=1`) moves the last 10 levels of
+the CPU tree search (`search1`) onto the GPU. Off by default.
+
+- **How it works:**
+  - The host stops at depth 62 − 10 and sends those nodes to the GPU.
+  - `expand_kernel` (in `shard72_expand.cuh`) walks the last 10 levels with the
+    same arithmetic and sieves as `search1`. It writes the leaves straight into
+    GPU memory, and `shard72_kernel` runs on them there.
+  - Leaves outside the 16 GPU groups go back to the host for `search2`, as before.
+- **Why:**
+  - `search1` is 97% of host time, and the tree still grows about 1.9× per
+    level near depth 62.
+  - So host work and PCIe traffic fall about 500×, and one host thread can keep
+    a GPU busy.
+- **Same results:** the leaves are exactly those `search1` would have written,
+  so the hash and cutoff starts are unchanged.
+- **Cost:** about 6% more GPU time when the host already keeps up. So use it
+  only when host cores are short, not as a default.
+
+72-bit sample on the 5070 Ti, fast kernel (span is the time from the first
+step-3 kernel to the last, from nsys):
+
+| Build | Host threads | Span | GPU busy |
+|---|---:|---:|---:|
+| Fast kernel | 1 | 9.30 s | 36% |
+| Fast kernel + `ARU_GPU_EXPAND=10` | 1 | 3.66 s | 100% |
+| Fast kernel | 4 | 3.46 s | 99% |
+| Fast kernel + `ARU_GPU_EXPAND=10` | 4 | 3.66 s | 100% |
+
+**Where the 6% comes from:**
+- `shard72_kernel` takes longer on expanded leaves than on host-written ones.
+- The expand kernel itself takes about 0.2 s of the 3.66 s.
+- Each launch now covers all 16 groups, so each record's group has to be known:
+  - The leaves are laid out in one segment per group. A 17th segment catches
+    the leaves that don't fit in their group's segment, and holds about 1% of them.
+  - `shard72_kernel<true>` reloads a group's constants only when the segment
+    changes.
+  - Mixing groups at random within a launch was 4.4% slower. Reloading the
+    constants for every prefix added another 3%.
+- Host-written batches use `shard72_kernel<false>`, which is the code as before.
+
+**Validated with the fast flags and `ARU_GPU_EXPAND=10`:**
+- the pruned gate hashes for N=45 (514C342E) and N=49 (B53548AB) at 1 and 4
+  threads;
+- the 72-bit sample (C6BDAF91), with the same sorted cutoff starts and with
+  forced whole-batch spot checks;
+- `validate_small.sh` at N=32 and 36 for B=24/K=13, B=32/K=13 and B=32/K=14, all
+  mod 81.
+  - Run it with `COLLATZ_SPLITDEPTH=10`. At the default split depth (22) the
+    tasks start below the expand depth and take the host path, so the expand
+    kernel never runs.
+
+**Untested:**
+- The rerun path, used if even the overflow segment fills up, has never run.
+- K=15 compiles for sm_100 (56 registers in `shard72_kernel<true>`) but has not run.
+
+**Tuning switches:**
+- `ARU_EXPAND_TAIL` (default 3): each thread follows one path down, then visits
+  its last 3 levels as an unrolled subtree.
+- `ARU_EXPAND_NODES` (default 2048 at L=10): nodes per batch, about 1.1M leaves
+  on average.
+
+**Measuring host capacity:** build with `-DARU_HOST_ONLY=1`.
+- It runs only the host's share: `search1`, `search2` for the CPU prefixes, and
+  record packing. It sends nothing to the GPU, and its hash is meaningless.
+- `-DARU_LOOKAHEAD_BITS=24` keeps its GPU setup small.
+- The cores needed per GPU are its compute time at T threads, times T, divided
+  by a normal run's GPU busy time. Compute time is wall time minus the setup
+  time that it prints.
 
 ## Benchmarks (RTX 5070 Ti)
 

@@ -98,8 +98,13 @@ using u128 = __uint128_t;
 #else
 #define ARU_RESTRICT
 #endif
+// ARU_GPU_EXPAND = L > 0: the last L levels of step 1 run on the GPU (shard72_expand.cuh),
+// which cuts the host's work per GPU by about 1.9^L. Needs ARU_SHARD_CARRY=1. Same hash.
+#ifndef ARU_GPU_EXPAND
+#define ARU_GPU_EXPAND 0
+#endif
 #ifndef ARU_SHARD_WORDS
-#define ARU_SHARD_WORDS 5
+#define ARU_SHARD_WORDS (ARU_GPU_EXPAND ? 6 : 5)
 #endif
 #ifndef ARU_SHARD_KERNEL
 #define ARU_SHARD_KERNEL 2
@@ -112,6 +117,13 @@ using u128 = __uint128_t;
 #endif
 #ifndef ARU_SHARD_CURSOR_REUSE
 #define ARU_SHARD_CURSOR_REUSE 0
+#endif
+// ARU_HOST_ONLY=1: measurement build. Runs step 1 (search1), the CPU prefixes (search2)
+// and the record packing, but sends nothing to the GPU, so its hash is meaningless. Its
+// wall time at COLLATZ_THREADS=T is the host's throughput with T cores, to compare with
+// the GPU busy time of a normal run (cores needed per GPU = host CPU-seconds / GPU busy).
+#ifndef ARU_HOST_ONLY
+#define ARU_HOST_ONLY 0
 #endif
 #ifndef ARU_SHARD_POWER_LUT
 #define ARU_SHARD_POWER_LUT 0
@@ -165,7 +177,9 @@ static_assert(!ARU_MERGE_EXITS || ARU_JUMP_BITS);
 static_assert(ARU_PREIMAGE_MOD == 9 || ARU_PREIMAGE_MOD == 81);
 const u32 MAXBITS = ARU_MAXBITS;
 static_assert(!ARU_SHARD_WORDS || (!ARU_COMPACT_PREFIX && !ARU_LOOKAHEAD_ORDER));
-static_assert(!ARU_SHARD_WORDS || (ARU_SHARD_WORDS == 4 || ARU_SHARD_WORDS == 5 || ARU_SHARD_WORDS == 8));
+static_assert(!ARU_SHARD_WORDS || (ARU_SHARD_WORDS == 4 || ARU_SHARD_WORDS == 5 || ARU_SHARD_WORDS == 6
+                                    || ARU_SHARD_WORDS == 8));
+static_assert(!ARU_GPU_EXPAND || ARU_SHARD_WORDS == 6);
 static_assert(ARU_SHARD_SLOTS > 0 && ARU_SHARD_CUTOFF_CAPACITY > 0);
 const u32 CUTOFFPOWER = 100;
 const u128 LARGENUMBERCUTOFF = (u128)1 << CUTOFFPOWER;
@@ -262,6 +276,16 @@ struct PrecomputedData {
     std::array<u32*, 16> fill{};
     std::array<size_t, 16> fill_words{};
 #endif
+#if ARU_GPU_EXPAND
+    // Pinned buffer of depth-EXPAND_DEPTH nodes for expand_kernel, and how many it holds.
+    u32* expand_fill = nullptr;
+    u32 expand_count = 0;
+    std::array<double, 16> expand_share = {0.05, 0.1, 0.15, 0.15, 0.15, 0.12, 0.1, 0.08,
+                                           0.05, 0.03, 0.02, 0.01, 0.01, 0.01, 0.01, 0.01};
+    u64 expand_reruns = 0;          // batches rerun because the overflow segment was full
+    u64 expand_leaves = 0;          // leaves expand_kernel wrote for shard72_kernel
+    u64 expand_overflow_leaves = 0; // of which in the overflow segment
+#endif
     // Whole-batch and sampled-prefix spot-check selection.
     std::mt19937 gen{41439u};
     std::uniform_int_distribution<> dis{1, (int)SPOTCHECKFREQUENCY};
@@ -329,6 +353,22 @@ int main() {
 
     CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync));
     CUDA_CHECK(cudaFree(0));
+#if ARU_SHARD_WORDS == 6
+    {   // Per-group constants for records that carry their group.
+        uint3 power[16];
+        for (u32 g = 0; g < 16; ++g) {
+            const u128 p = THREEPOWERS[THREEPOWEROFFSET + g];
+            power[g] = make_uint3(u32(p), u32(p >> 32), u32(p >> 64));
+        }
+        CUDA_CHECK(cudaMemcpyToSymbol(SHARD_GROUP_MAGIC, TABLES.magicnumbers.data(), sizeof(SHARD_GROUP_MAGIC)));
+        CUDA_CHECK(cudaMemcpyToSymbol(SHARD_GROUP_POWER, power, sizeof(power)));
+    }
+#endif
+#if ARU_GPU_EXPAND
+    CUDA_CHECK(cudaMemcpyToSymbol(EXPAND_POW3, THREEPOWERS, sizeof(EXPAND_POW3)));
+    fprintf(stderr, "GPU expand: the last %u levels of step 1 (from depth %u) run on the GPU, "
+                    "%u nodes per batch.\n", EXPAND_LEVELS, EXPAND_DEPTH, EXPAND_NODES);
+#endif
     // The lookahead bitvectors are built on the GPU (precompute) and copied back for
     // the CPU mirror (search2).
     u32* d_flat;
@@ -398,6 +438,9 @@ int main() {
     // Launch every partial batch of one worker and wait for all of its GPU work.
     auto finish_worker = [&](PrecomputedData& w) {
         u64 launches = 0;
+#if ARU_GPU_EXPAND
+        launches += submit_expand_batch(&w, d_flat, d_flatmod9sieve);
+#endif
         for (u32 group = 0; group < 16; ++group) {
             launches += launchkernel(&w, group, d_flat, d_flatmod9sieve, THREEPOWEROFFSET + group);
         }
@@ -419,6 +462,7 @@ int main() {
 
     u64 total_launches = 0;
     u64 total_spot_checks = 0;
+    u64 total_expand_reruns = 0, total_overflow_leaves = 0, total_expand_leaves = 0;
     u32 total_hash = 0;
     if (nthreads == 1) {
         size_t case_index = 0;
@@ -461,6 +505,11 @@ int main() {
             total_spot_checks = data.spot_check_count;
             total_hash = data.complete_hash;
         }
+#if ARU_GPU_EXPAND
+        total_expand_reruns = data.expand_reruns;
+        total_overflow_leaves = data.expand_overflow_leaves;
+        total_expand_leaves = data.expand_leaves;
+#endif
         release_worker(data);
     } else {
         std::vector<Task> tasks;
@@ -503,6 +552,11 @@ int main() {
             total_launches += launches[i];
             total_spot_checks += workers[i].spot_check_count;
             total_hash ^= workers[i].complete_hash;
+#if ARU_GPU_EXPAND
+            total_expand_reruns += workers[i].expand_reruns;
+            total_overflow_leaves += workers[i].expand_overflow_leaves;
+            total_expand_leaves += workers[i].expand_leaves;
+#endif
         }
     }
 
@@ -516,6 +570,11 @@ int main() {
     if (!cases.empty()) {
         fprintf(stderr, "Number of kernel launches = %" PRIu64 ". Spot checks = %" PRIu64
                         ". Complete hash = %X.\n", total_launches, total_spot_checks, total_hash);
+#if ARU_GPU_EXPAND
+        fprintf(stderr, "Expanded leaves = %" PRIu64 ", of which in the overflow segment = %" PRIu64
+                        ". Expand batches rerun for room = %" PRIu64 ".\n",
+                total_expand_leaves, total_overflow_leaves, total_expand_reruns);
+#endif
     }
 
     CUDA_CHECK(cudaFree(d_flat));
@@ -951,6 +1010,27 @@ u64 search1(u128 base, //n0
         return 0;
     }
 
+#if ARU_GPU_EXPAND
+    // Hand the last EXPAND_LEVELS levels to the GPU (expand_kernel). Not while collecting
+    // tasks: a task deeper than EXPAND_DEPTH takes the host path below to its leaves.
+    if (sigfig == EXPAND_DEPTH && !data->tasks) {
+        u32*& fill = data->expand_fill;
+        if (fill == nullptr) {
+            CUDA_CHECK(cudaMallocHost(&fill, size_t(EXPAND_NODES) * EXPAND_NODE_WORDS * sizeof(u32)));
+        }
+        u32* record = fill + size_t(data->expand_count) * EXPAND_NODE_WORDS;
+        const u128 n = u128(number);
+        record[0] = u32(base); record[1] = u32(base >> 32);
+        record[2] = u32(n); record[3] = u32(n >> 32); record[4] = u32(n >> 64); record[5] = u32(n >> 96);
+        record[6] = threepower | (doubleeven << 8) | (numevens << 16);
+        record[7] = 0;
+        if (++data->expand_count == EXPAND_NODES) {
+            return submit_expand_batch(data, d_flat, d_flatmod9sieve);
+        }
+        return 0;
+    }
+#endif
+
     // If we've reached k == N - A we're done. We either store the result for batch
     // processing on the GPU or, in rare cases, process the case on the CPU.
     if (sigfig == MAXBITSINITIAL) {
@@ -969,9 +1049,10 @@ u64 search1(u128 base, //n0
 #if ARU_SHARD_WORDS == 4
         record[0] = u32(base >> data->shard_depth);
         record[1] = u32(number); record[2] = u32(number >> 32); record[3] = u32(number >> 64);
-#elif ARU_SHARD_WORDS == 5
+#elif ARU_SHARD_WORDS == 5 || ARU_SHARD_WORDS == 6
         record[0] = u32(base); record[1] = u32(base >> 32);
         record[2] = u32(number); record[3] = u32(number >> 32); record[4] = u32(number >> 64);
+        if constexpr (ARU_SHARD_WORDS == 6) record[5] = bigindex;
 #else
         record[0] = u32(base); record[1] = u32(base >> 32);
         record[2] = u32(base >> 64); record[3] = u32(base >> 96);

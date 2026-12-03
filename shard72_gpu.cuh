@@ -22,7 +22,8 @@ struct ShardStart {
 __host__ __device__ inline ShardPrefix decode_shard_prefix(const u32* words, ShardRoot root) {
     if constexpr (ARU_SHARD_WORDS == 4) {
         return {root.base | (u64(words[0]) << root.depth), words[1], words[2], words[3]};
-    } else if constexpr (ARU_SHARD_WORDS == 5) {
+    } else if constexpr (ARU_SHARD_WORDS == 5 || ARU_SHARD_WORDS == 6) {
+        // 6 words: the same, then the record's group (see SHARD_GROUP_* below).
         return {u64(words[0]) | (u64(words[1]) << 32), words[2], words[3], words[4]};
     } else {
         return {u64(words[0]) | (u64(words[1]) << 32), words[4], words[5], words[6]};
@@ -36,6 +37,22 @@ __device__ __forceinline__ ShardPrefix load_shard_prefix(const u32* words, u32 i
     }
     return decode_shard_prefix(words + size_t(idx) * ARU_SHARD_WORDS, root);
 }
+
+// Segmented input (shard72_kernel<true>, for ARU_GPU_EXPAND): one launch covers all 16
+// groups. Segment g < 16 holds group g's records, segment 16 (the overflow segment) those
+// that did not fit in their own segment, of any group. Segment g starts at record
+// offset[g] and holds at most cap[g]; expand_kernel writes the counts on the GPU. The
+// launch's prefixes are the segments' records in order. Keeping the groups apart
+// matters: mixing them in one launch was 4.4% slower (the lookahead reads then spread over
+// all 16 bitvectors at once). The kernel takes each group's magic number and 3^f from
+// these tables, and an overflow record's group from its sixth word.
+constexpr u32 SHARD_SEGMENTS = 17;
+struct ShardSegments {
+    u32 offset[SHARD_SEGMENTS];
+    u32 cap[SHARD_SEGMENTS];
+};
+__constant__ u64 SHARD_GROUP_MAGIC[16];
+__constant__ uint3 SHARD_GROUP_POWER[16];
 
 // The trajectory holds n itself, though the prefix records hold n + 1 (see
 // shard_minus_one).
@@ -411,6 +428,7 @@ __device__ __forceinline__ void shard_finish_prefix(u32 idx, u32 hash, u32* resu
 #define ARU_SHARD_CARRY 0
 #endif
 static_assert(!ARU_SHARD_CARRY || ARU_SHARD_KERNEL == 2);
+static_assert(!ARU_GPU_EXPAND || ARU_SHARD_CARRY, "ARU_GPU_EXPAND needs ARU_SHARD_CARRY=1");
 
 // Start s of a running candidate, from its descent limit s - 1. That limit is
 // make_shard_start(shard_minus_one(prefix), suffix), which only changes the low
@@ -427,9 +445,9 @@ __device__ __forceinline__ ShardStart shard_state_start(const ShardState& st) {
 
 // Step 2 for one prefix, by the whole warp: writes the suffixes that pass the lookahead and
 // preimage sieves to list (in increasing order) and returns how many there are.
-__device__ __forceinline__ u32 shard_survivors(const u32* ARU_RESTRICT flat, const u32* ARU_RESTRICT mod9,
-                                               ShardPrefix prefix, u32 group, u64 magic, u16* list,
-                                               u32 lane) {
+// bv is the group's lookahead bitvector (flat + lookahead_offset(group)), mask its index mask.
+__device__ __forceinline__ u32 shard_survivors(const u32* ARU_RESTRICT bv, u64 mask, const u32* ARU_RESTRICT mod9,
+                                               ShardPrefix prefix, u64 magic, u16* list, u32 lane) {
     constexpr u32 full = 0xffffffffu;
     const u32 lower = u32(prefix.base);
     const u32 upper = u32(prefix.base >> 32);
@@ -437,9 +455,9 @@ __device__ __forceinline__ u32 shard_survivors(const u32* ARU_RESTRICT flat, con
                                          + 4 * (upper & 0x3FFFF) + 4 * (upper >> 18)) % 9
                                       : u32(prefix.base % PREIMAGE_MOD);
     u64 index;
-    if constexpr (ARU_LOOKAHEAD_BITS <= 32) index = (u32(magic) * prefix.lo) & u32(lookahead_mask(group));
-    else index = (magic * (u64(prefix.lo) | (u64(prefix.mid) << 32))) & lookahead_mask(group);
-    const u32* ARU_RESTRICT lookahead = flat + lookahead_offset(group) + index / 32;
+    if constexpr (ARU_LOOKAHEAD_BITS <= 32) index = (u32(magic) * prefix.lo) & u32(mask);
+    else index = (magic * (u64(prefix.lo) | (u64(prefix.mid) << 32))) & mask;
+    const u32* ARU_RESTRICT lookahead = bv + index / 32;
     const u32* ARU_RESTRICT residue = mod9 + LASTBITSTEPS * mod;
     __syncwarp(full); // every lane has read its item of the previous list
     const u32 low = lookahead[lane];
@@ -462,12 +480,14 @@ __device__ __forceinline__ u32 shard_survivors(const u32* ARU_RESTRICT flat, con
 }
 
 // The ARU_SHARD_CARRY form of the warp loop: one warp, prefixes first, first + stride, ...
+// SEGMENTED: the input is segmented, and seg (shared memory) is as in shard72_kernel.
+template <bool SEGMENTED>
 __device__ __forceinline__ void shard_warp_carry(const u32* ARU_RESTRICT flat, const u32* ARU_RESTRICT mod9,
                                                  const u32* ARU_RESTRICT input, ShardRoot root, u32 group,
                                                  u32 prefixes, u64 magic, uint3 power, u32* results,
                                                  u32 sample_first, u32 sample_count, ShardStart* cutoffs,
                                                  u32 capacity, const JumpSlot* jt, u16* list,
-                                                 u32 first, u32 stride) {
+                                                 u32 first, u32 stride, const u32* seg) {
     constexpr u32 full = 0xffffffffu;
     const u32 lane = threadIdx.x % 32;
     u32* const cutoff_count = results + HASH_WORDS;
@@ -482,16 +502,44 @@ __device__ __forceinline__ void shard_warp_carry(const u32* ARU_RESTRICT flat, c
     u32 hash = 0;               // this lane's finished candidates
     u32 run_hash = 0;           // this lane's running candidate
     u32 run_sample = ~0u;       // its prefix's sample slot
+    // The open group's bitvector and index mask, and (SEGMENTED) its constants. Without
+    // segments they are fixed for the launch; with them they change only with the segment
+    // (or per record in the overflow segment).
+    const u32* bv = flat + lookahead_offset(group);
+    u64 mask = lookahead_mask(group);
+    u32 segment = 0, rec_base = 0;
+    auto set_group = [&](u32 g) {
+        group = g;
+        magic = SHARD_GROUP_MAGIC[g];
+        power = SHARD_GROUP_POWER[g];
+        bv = flat + lookahead_offset(g);
+        mask = lookahead_mask(g);
+    };
+    if constexpr (SEGMENTED) {
+        rec_base = seg[SHARD_SEGMENTS + 1];
+        set_group(0);
+    }
     for (;;) {
         const u32 parked = __ballot_sync(full, !active);
         if (next >= total) {
             if (parked == full && idx >= prefixes) break;
             if (parked != 0 && idx < prefixes) { // open the next prefix
-                prefix = load_shard_prefix(input, idx, root);
+                if constexpr (SEGMENTED) {
+                    if (idx >= seg[segment + 1]) { // the next segment (idx only grows)
+                        do ++segment; while (idx >= seg[segment + 1]);
+                        rec_base = seg[SHARD_SEGMENTS + 1 + segment];
+                        if (segment < 16) set_group(segment);
+                    }
+                    const u32 record = idx + rec_base;
+                    prefix = load_shard_prefix(input, record, root);
+                    if (segment == 16) set_group(input[size_t(record) * ARU_SHARD_WORDS + 5]);
+                } else {
+                    prefix = load_shard_prefix(input, idx, root);
+                }
                 less = shard_minus_one(prefix);
                 merge = make_merge_base(prefix);
                 sample = idx - sample_first < sample_count ? idx - sample_first : ~0u;
-                total = shard_survivors(flat, mod9, prefix, group, magic, list, lane);
+                total = shard_survivors(bv, mask, mod9, prefix, magic, list, lane);
                 next = 0;
                 idx += stride;
                 continue;
@@ -522,6 +570,10 @@ __device__ __forceinline__ void shard_warp_carry(const u32* ARU_RESTRICT flat, c
     if (lane == 0 && warp_hash != 0) atomicXor(results + first % HASHTABLESIZE, warp_hash);
 }
 
+// SEGMENTED (shard72_kernel<true>): the input is segmented (see ShardSegments), with the
+// segment counts at group_counts; prefixes and group are then unused. Otherwise one group,
+// and the code is the same as before segments existed.
+template <bool SEGMENTED>
 __global__
 #if ARU_MIN_BLOCKS
 __launch_bounds__(ARU_THREADS, ARU_MIN_BLOCKS)
@@ -531,7 +583,25 @@ void shard72_kernel(const u32* ARU_RESTRICT flat, const u32* ARU_RESTRICT mod9,
                     const u32* ARU_RESTRICT input, ShardRoot root, u32 group, u32 prefixes,
                     u64 magic, uint3 power, u32* ARU_RESTRICT results,
                     u32 sample_first, u32 sample_count, ShardStart* ARU_RESTRICT cutoffs,
-                    u32 capacity, const JumpEntry* ARU_RESTRICT jump_table) {
+                    u32 capacity, const JumpEntry* ARU_RESTRICT jump_table,
+                    ShardSegments segments, const u32* ARU_RESTRICT group_counts) {
+    // SEGMENTED: seg[s] (s <= 16) is the launch index of segment s's first record and
+    // seg[17] the total; seg[18 + s] is offset[s] - seg[s], so launch index i in segment s
+    // is record i + seg[18 + s]. (In shared memory: indexing the parameter by segment
+    // would put it on the stack.) group_counts[g] counts every leaf of group g, including
+    // those that went to the overflow segment; group_counts[16] counts those. If even the
+    // overflow segment ran out of room, nothing runs and the host reruns the batch.
+    __shared__ u32 seg_smem[2 * SHARD_SEGMENTS + 1];
+    if (SEGMENTED && threadIdx.x == 0) {
+        u32 total = 0;
+#pragma unroll
+        for (u32 s = 0; s < SHARD_SEGMENTS; ++s) {
+            seg_smem[s] = total;
+            seg_smem[SHARD_SEGMENTS + 1 + s] = segments.offset[s] - total;
+            total += min(group_counts[s], segments.cap[s]);
+        }
+        seg_smem[SHARD_SEGMENTS] = group_counts[16] > segments.cap[16] ? 0 : total;
+    }
     // Dynamic shared memory: the jump table (if any), then one survivor list per warp.
     extern __shared__ __align__(16) u32 shard_dynamic[];
 #if ARU_JUMP_BITS
@@ -558,13 +628,15 @@ void shard72_kernel(const u32* ARU_RESTRICT flat, const u32* ARU_RESTRICT mod9,
     if (threadIdx.x < 16) shard_pow3[threadIdx.x] = THREEPOWERS_DEV[threadIdx.x];
 #endif
     __syncthreads();
+    if constexpr (SEGMENTED) prefixes = seg_smem[SHARD_SEGMENTS];
     // Persistent blocks: each warp (or thread) takes prefixes with a grid-wide stride.
     const u32 per_block = ARU_SHARD_KERNEL ? ARU_THREADS / 32 : ARU_THREADS;
     const u32 first = blockIdx.x * per_block + (ARU_SHARD_KERNEL ? threadIdx.x / 32 : threadIdx.x);
     if constexpr (ARU_SHARD_CARRY) {
-        shard_warp_carry(flat, mod9, input, root, group, prefixes, magic, power, results,
+        shard_warp_carry<SEGMENTED>(flat, mod9, input, root, group, prefixes, magic, power, results,
                          sample_first, sample_count, cutoffs, capacity, jt,
-                         survivors + (threadIdx.x / 32) * SURVIVOR_CAPACITY, first, gridDim.x * per_block);
+                         survivors + (threadIdx.x / 32) * SURVIVOR_CAPACITY, first, gridDim.x * per_block,
+                         seg_smem);
     } else
     for (u32 idx = first; idx < prefixes; idx += gridDim.x * per_block) { // Warp-uniform.
     const ShardPrefix prefix = load_shard_prefix(input, idx, root);
