@@ -19,22 +19,10 @@ Benchmarks (full run, RTX 5070 Ti, CUDA 13.5, 8-core CPU):
 | 48 | 37.2 s    | 19.1 s      | DA4CEAAF |
 | 49 | 68.8 s    | 32.9 s      | F1C5814E |
 | 50 | 126 s     | 61.1 s      | 9B4A1985 |
-| 52 | 446 s     | –           | D3DDFAE9 |
+| 52 | 446 s     | 208 s       | D3DDFAE9 |
 
-```mermaid
----
-config:
-  themeVariables:
-    xyChart:
-      plotColorPalette: "#257de0, #f47230"
----
-xychart-beta
-    title "Wall time (s) by N: bars = 1 process, line = 6 processes"
-    x-axis "N" [45, 46, 47, 48, 49, 50]
-    y-axis "Seconds" 0 --> 130
-    bar [7.8, 12.1, 20.8, 37.2, 68.8, 126]
-    line [6.0, 7.9, 11.7, 19.1, 32.9, 61.1]
-```
+![Relative cost per number checked vs N](scaling.svg)
 
-Time grows ~1.85x per extra bit. Estimated 2^60 with 6 processes: roughly 10-17 hours.
+Each extra bit costs ~1.85x the time, less than double, so cost per number falls as N grows (chart: 1.0 = linear).
+Estimated 2^60 with 6 processes: roughly 8-15 hours.
 With an Nvidia RTX 3060 (1 process) verification up to 2^60 takes about 24 hours.
