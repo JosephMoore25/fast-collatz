@@ -2,10 +2,11 @@
 """Draw scaling.svg: relative cost per number checked vs N, on a log scale.
 
 Usage: python3 benchmark-data/plot_scaling.py benchmark-data/sweep-45-52.txt \
-           benchmark-data/sweep-step-kernel.txt > scaling.svg
-Sweep lines are "N=<n> T=<threads> rc=0 Complete hash = <hex> WALL <s> ...";
-other lines are ignored. The first file is the host pipeline before the
-step-kernel changes, the second the step-kernel changes.
+           benchmark-data/sweep-step-kernel.txt benchmark-data/sweep-pruned.txt > scaling.svg
+Sweep lines are "N=<n> T=<threads> [pruned] rc=0 Complete hash = <hex> WALL <s> [SETUP <s>] ...";
+other lines are ignored. The files are the host pipeline before the step
+kernel, the step kernel, and the pruned build (ARU_PRUNED=1). Pruned times
+are plotted without their fixed setup (about 9 s for the B=32 bitvectors).
 """
 import math
 import re
@@ -16,32 +17,34 @@ OLD_1 = {45: 7.8, 46: 12.1, 47: 20.8, 48: 37.2, 49: 68.8, 50: 126, 52: 446}
 OLD_6 = {45: 6.0, 46: 7.9, 47: 11.7, 48: 19.1, 49: 32.9, 50: 61.1, 52: 208}
 
 
-def load(path):
+def load(path, tag=""):
     runs = {}
     for line in open(path):
-        m = re.match(r"N=(\d+) T=(\d+) rc=0 .*WALL ([\d.]+)", line)
+        m = re.match(rf"N=(\d+) T=(\d+) {tag}rc=0 .*WALL ([\d.]+)(?: SETUP ([\d.]+))?", line)
         if m:
-            runs.setdefault(int(m[2]), {})[int(m[1])] = float(m[3])
+            runs.setdefault(int(m[2]), {})[int(m[1])] = float(m[3]) - float(m[4] or 0)
     return runs
 
 
 host = load(sys.argv[1])
 kernel = load(sys.argv[2])
+pruned = load(sys.argv[3], "pruned ")
 
 ref = OLD_1[45]  # normalised to the original single process at N=45
 def rel(n, t):
     return t / 2 ** (n - 45) / ref
 
-# (label, data, colour, dashed). Colours are categorical slots 1-3 of the
+# (label, data, colour, dashed). Colours are categorical slots 1-4 of the
 # validated default palette; the original builds are grey context.
-series = [("Step kernel, 4 threads", kernel[4], "#257de0", False),
-          ("Host pipeline, 4 threads", host[4], "#f47230", False),
-          ("Host pipeline, 1 thread", host[1], "#00b894", False),
+series = [("Pruned, 4 threads", pruned[4], "#257de0", False),
+          ("Pruned, 1 thread", pruned[1], "#f2a600", False),
+          ("Step kernel, 4 threads", kernel[4], "#f47230", False),
+          ("Host pipeline, 4 threads", host[4], "#00b894", False),
           ("Original main, 6 processes", OLD_6, "#a0a0a0", True),
           ("Original main, 1 process", OLD_1, "#c8c8c8", True)]
 
 W, H, L, R, T, B = 760, 480, 70, 600, 124, 404
-LO, HI = 0.05, 1.2
+LO, HI = 0.03, 1.2
 xs = list(range(45, 53))
 X = lambda n: L + 25.6 + (n - 45) * (R - L - 51.2) / 7
 Y = lambda v: B - (math.log10(v) - math.log10(LO)) / (math.log10(HI) - math.log10(LO)) * (B - T)
@@ -53,8 +56,8 @@ out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBo
        '<text x="70" y="42" font-size="12" fill="#6b6b6b">Wall time ÷ 2^(N−45), normalised to the original '
        '1 process at N=45, log scale. Flat = time doubles</text>',
        '<text x="70" y="58" font-size="12" fill="#6b6b6b">per extra bit; lower is better. '
-       'Markers are measured runs; the step kernel was measured at N=45, 49 and 52.</text>']
-# Legend: this build and its predecessor on the first row, the originals on the second.
+       'Pruned runs exclude their fixed ~9 s setup. Step kernel measured at N=45, 49, 52.</text>']
+# Legend: the pruned build and the step kernel on the first row, older builds on the second.
 for row, items in enumerate((series[:3], series[3:])):
     lx, ly = L, 80 + 18 * row
     for label, _, colour, dashed in items:
@@ -62,7 +65,7 @@ for row, items in enumerate((series[:3], series[3:])):
         out.append(f'<line x1="{lx}" x2="{lx+18}" y1="{ly}" y2="{ly}" stroke="{colour}" stroke-width="2"{dash}/>')
         out.append(f'<text x="{lx+23}" y="{ly+4}" font-size="11" fill="#1f1f1f">{label}</text>')
         lx += 23 + len(label) * 5.6 + 18
-for v in (0.05, 0.1, 0.2, 0.5, 1.0):
+for v in (0.03, 0.05, 0.1, 0.2, 0.5, 1.0):
     out.append(f'<line x1="{L}" x2="{R}" y1="{Y(v):.1f}" y2="{Y(v):.1f}" stroke="#e7e7e7" stroke-width="1"/>')
     out.append(f'<text x="{L-8}" y="{Y(v)+4:.1f}" font-size="12" fill="#6b6b6b" text-anchor="end">{v:g}</text>')
 for n in xs:
