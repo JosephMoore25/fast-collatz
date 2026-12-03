@@ -25,7 +25,10 @@ using u32 = uint32_t; using u64 = uint64_t; using u128 = unsigned __int128;
 
 static int N, B, K, MERGE, MOD, MBI, TPO, WIDE, NARROW;
 constexpr int NUM = 306, DEN = 485; // 485/306 > log2(3)
-constexpr int CUTOFF_BITS = 100, GUARD_BITS = 90, A_CAP = 8, B_CAP = 31;
+#ifndef REF_CUTOFF_BITS
+#define REF_CUTOFF_BITS 100 // the program's ARU_CUTOFF_BITS
+#endif
+constexpr int CUTOFF_BITS = REF_CUTOFF_BITS, GUARD_BITS = CUTOFF_BITS - 10, A_CAP = 8, B_CAP = 31;
 
 static inline u128 T(u128 x) { return (x & 1) ? (3 * x + 1) / 2 : x / 2; }
 static inline int trailing_ones(u128 x) { int t = 0; while (x & 1) { x >>= 1; t++; } return t; }

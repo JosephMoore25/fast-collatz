@@ -135,9 +135,9 @@ constexpr u32 JUMP_OEE = 1u << 31;
 __host__ __device__ constexpr u32 jump_value(u32 e) { return e & JUMP_VALUE_MASK; }
 __host__ __device__ constexpr u32 jump_odd(u32 e) { return (e >> 24) & 15; }
 // From n < 2^JUMP_GUARD_BITS, K <= 17 steps keep n + 1 below 2^CUTOFFPOWER: each step
-// multiplies n + 1 by at most 3/2, and (3/2)^17 2^90 < 2^99.95.
-constexpr u32 JUMP_GUARD_BITS = 90;
-static_assert(JUMP_K <= 15 && CUTOFFPOWER == 100);
+// multiplies n + 1 by at most 3/2, and (3/2)^17 2^(C-10) < 2^(C-0.05).
+constexpr u32 JUMP_GUARD_BITS = CUTOFFPOWER - 10;
+static_assert(JUMP_K <= 15 && JUMP_GUARD_BITS + 10 == CUTOFFPOWER);
 
 using JumpEntry = u32;
 static const JumpEntry* D_JUMP = nullptr; // device copy, set in main()

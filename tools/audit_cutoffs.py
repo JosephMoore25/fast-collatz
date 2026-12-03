@@ -1,6 +1,7 @@
 """Explain every difference between two cutoff lists with exact integer arithmetic.
 
-A cutoff start is one whose step-3 trajectory reaches n + 1 >= 2^100 before it exits.
+A cutoff start is one whose step-3 trajectory reaches n + 1 >= 2^C before it exits
+(C = --cutoff-bits, 100 by default).
 When the pruning rules change, starts can leave or join the list. For each start in
 the symmetric difference this script replays, from the start itself, step 3 under the
 old rules (two pairs per checkpoint, descent only) and under the new rules (K-step
@@ -20,8 +21,9 @@ then checks that every start is accounted for:
 import argparse
 import sys
 
-CUTOFF = 1 << 100
-GUARD = 1 << 90
+CUTOFF_BITS = 100  # --cutoff-bits; the guard is 10 bits below
+CUTOFF = 1 << CUTOFF_BITS
+GUARD = 1 << (CUTOFF_BITS - 10)
 
 
 def T(x):
@@ -107,7 +109,7 @@ def run_new(s, m, k, merge):
         for _ in range(k):
             f += m & 1
             m = T(m)
-            assert m + 1 < CUTOFF, "a jump crossed 2^100"
+            assert m + 1 < CUTOFF, f"a jump crossed 2^{CUTOFF_BITS}"
         if m + 1 < s:
             return ("cutoff" if cut else "exit", rnd, "descent")
         if merge:
@@ -151,9 +153,13 @@ def main():
     ap.add_argument("--no-merge", action="store_true")
     ap.add_argument("--lookahead", type=int, default=24)
     ap.add_argument("--mod", type=int, default=9, choices=(9, 81))
+    ap.add_argument("--cutoff-bits", type=int, default=100, help="ARU_CUTOFF_BITS of both builds")
     ap.add_argument("old")
     ap.add_argument("new")
     args = ap.parse_args()
+    global CUTOFF_BITS, CUTOFF, GUARD
+    CUTOFF_BITS = args.cutoff_bits
+    CUTOFF, GUARD = 1 << CUTOFF_BITS, 1 << (CUTOFF_BITS - 10)
     depth = args.bits - 10
     read = lambda p: {int(line, 16) for line in open(p) if line.strip()}
     old, new = read(args.old), read(args.new)
@@ -175,7 +181,7 @@ def main():
                 assert n1 < s and x == s
                 why = "pruned in step 2: start = 10 mod 81 is T^6((64s-73)/81)"
             elif n[0] == "exit":
-                why = f"step 3 exits by {n[2]} in round {n[1]}, before 2^100"
+                why = f"step 3 exits by {n[2]} in round {n[1]}, before 2^{CUTOFF_BITS}"
             else:
                 cert = lookahead_certificate(s, m, args.lookahead)
                 why = f"pruned in step 2: {cert}" if cert else None
@@ -189,7 +195,7 @@ def main():
                 print(f"UNEXPLAINED only-new {s:X}: new rules give {n}")
                 problems += 1
                 continue
-            key = f"only-new: old rules exit first ({o[0]}), new rules reach 2^100"
+            key = f"only-new: old rules exit first ({o[0]}), new rules reach 2^{CUTOFF_BITS}"
             if o[0] == "cutoff":
                 print(f"UNEXPLAINED only-new {s:X}: both rule sets cut off")
                 problems += 1

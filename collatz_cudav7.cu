@@ -2,7 +2,7 @@
  Compile with something like
  "nvcc -std=c++17 -O3 -arch=sm_100 -o collatz_cudav7 collatz_cudav7.cu".
  Adjust -arch according to your GPU.
- Adjust MAXBITS and CUTOFFPOWER as appropriate. As written, we need CUTOFFPOWER >= 96.
+ Adjust MAXBITS and CUTOFFPOWER as appropriate. CUTOFFPOWER (-DARU_CUTOFF_BITS) must be in (96, 123].
  Run with "echo "3 2 2 9 1 0" | ./collatz_cudav7" for a complete calculation, or
  use one of the files cases_tiny, cases_small or cases_big. Simply run
  "head -n $i cases_small | tail -n 1 | ./collatz_cudav7" to run the i'th case.
@@ -181,7 +181,16 @@ static_assert(!ARU_SHARD_WORDS || (ARU_SHARD_WORDS == 4 || ARU_SHARD_WORDS == 5 
                                     || ARU_SHARD_WORDS == 8));
 static_assert(!ARU_GPU_EXPAND || ARU_SHARD_WORDS == 6);
 static_assert(ARU_SHARD_SLOTS > 0 && ARU_SHARD_CUTOFF_CAPACITY > 0);
-const u32 CUTOFFPOWER = 100;
+// Starts whose trajectory reaches n + 1 >= 2^CUTOFFPOWER are cut off and reported. n lives
+// in 128 bits, and one odd run (a <= 8) multiplies n + 1 by at most (3/2)^8 < 2^4.68 before
+// the test, so CUTOFFPOWER <= 123. The jump guard (prune_tables.cuh) is CUTOFFPOWER - 10.
+// Raising it from 100 shrinks the cutoff list by about 2x per bit, and changes the hash
+// wherever a start used to be cut off.
+#ifndef ARU_CUTOFF_BITS
+#define ARU_CUTOFF_BITS 100
+#endif
+const u32 CUTOFFPOWER = ARU_CUTOFF_BITS;
+static_assert(CUTOFFPOWER > 96 && CUTOFFPOWER <= 123);
 const u128 LARGENUMBERCUTOFF = (u128)1 << CUTOFFPOWER;
 const u32 U32LARGENUMBERCUTOFF = (u32)1 << (CUTOFFPOWER - 96);
 // The widest lookahead; group g uses lookahead_bits(g) <= STEPSIZEINITIAL.
@@ -225,6 +234,9 @@ u128 THREEPOWERS[80]; // Initialised in main()
 #include "prune_tables.cuh"
 
 struct ShardPipeline;
+struct StreamUnit;
+// Stream mode (stream_mode.hpp) needs records that do not depend on their root.
+#define ARU_STREAM_CAPABLE (ARU_SHARD_WORDS == 5 || ARU_SHARD_WORDS == 6)
 
 // Lookup tables, written once by main() and precompute(), then read-only and
 // shared by every worker thread.
@@ -293,7 +305,17 @@ struct PrecomputedData {
     // Task-collection mode (no GPU): stop at sigfig >= splitdepth and record the call.
     std::vector<Task>* tasks = nullptr;
     u32 splitdepth = 0;
+    // Stream mode (stream_mode.hpp): cutoff starts go here as {lo, mid, hi} words
+    // instead of to stdout, and stream_prefixes counts the depth-(N-10) prefixes
+    // (GPU and CPU) this worker has retired since its last unit flush.
+    std::vector<u32>* cutoff_sink = nullptr;
+    u64 stream_prefixes = 0;
+    // The unit that batches submitted now belong to; each batch credits its own unit
+    // when it retires, so a worker never waits for its pipeline at a unit boundary.
+    StreamUnit* stream_owner = nullptr;
 };
+// Prefixes retired by every worker, for stream mode's progress lines.
+static std::atomic<u64> STREAM_PROGRESS{0};
 
 static void check_cuda(cudaError_t result, const char* operation) {
     if (result != cudaSuccess) {
@@ -314,6 +336,11 @@ u32 search3(u128 base, u128 number, PrecomputedData* data);
 u64 launchkernel(PrecomputedData* data, u32 bigindex, u32* d_flat,
                  u32* d_flatmod9sieve, u32 threepower);
 
+#if ARU_STREAM_CAPABLE
+static void stream_batch_opened(StreamUnit* unit);
+static void stream_batch_retired(StreamUnit* unit, u32 hash, u64 prefixes, const std::vector<u32>& cutoffs,
+                                 u64 queued_checks);
+#endif
 #if ARU_SHARD_WORDS
 #include "shard72_batch.hpp"
 #endif
@@ -329,6 +356,54 @@ static bool parse_state(const std::string& text, u128& result) {
     }
     return true;
 }
+
+// Parse the six fields of a case line ("base k odd value doubleeven evens").
+static bool parse_case(const std::string& line, Task& task) {
+    std::istringstream input(line);
+    u64 base, k, odd_steps, doubleeven, even_steps;
+    u128 value;
+    std::string value_text, extra;
+    if (!(input >> base >> k >> odd_steps >> value_text >> doubleeven >> even_steps) ||
+        (input >> extra) || k < 2 || k > MAXBITSINITIAL ||
+        odd_steps > k || doubleeven > 2 || even_steps > k ||
+        !parse_state(value_text, value) || value == 0 || value > THREEPOWERS[odd_steps] ||
+        (ARU_SHARD_WORDS == 4 && k + 32 < MAXBITSINITIAL) ||
+        (k < 64 && base >= (u64(1) << k))) {
+        return false;
+    }
+    task = {base, u32(k), u32(odd_steps), value, u32(doubleeven), u32(even_steps)};
+    return true;
+}
+
+// Launch every partial batch of one worker and wait for all of its GPU work.
+static u64 finish_worker(PrecomputedData& w, u32* d_flat, u32* d_flatmod9sieve) {
+    u64 launches = 0;
+#if ARU_GPU_EXPAND
+    launches += submit_expand_batch(&w, d_flat, d_flatmod9sieve);
+#endif
+    for (u32 group = 0; group < 16; ++group) {
+        launches += launchkernel(&w, group, d_flat, d_flatmod9sieve, THREEPOWEROFFSET + group);
+    }
+#if ARU_SHARD_WORDS
+    finish_shard_case(&w);
+#endif
+    return launches;
+}
+
+static void release_worker(PrecomputedData& w) {
+#if ARU_REUSE_BUFFERS
+    if (w.batch_input) CUDA_CHECK(cudaFree(w.batch_input));
+    if (w.batch_hash) CUDA_CHECK(cudaFree(w.batch_hash));
+    w.batch_input = nullptr; w.batch_hash = nullptr;
+#endif
+#if ARU_SHARD_WORDS
+    destroy_shard_pipeline(&w);
+#endif
+}
+
+#if ARU_STREAM_CAPABLE
+#include "stream_mode.hpp"
+#endif
 
 int main() {
     // More hardware queues, so kernels from many streams do not falsely serialise.
@@ -396,8 +471,30 @@ int main() {
             "preimage mod %u.\n", STEPSIZEINITIAL, ARU_LOOKAHEAD_WIDE_GROUPS, ARU_LOOKAHEAD_NARROW_BITS,
             LOOKAHEAD_TOTAL_WORDS * 4.0 / double(u64(1) << 30), ARU_JUMP_BITS, ARU_MERGE_EXITS, PREIMAGE_MOD);
 
-    fprintf(stderr, "Setup seconds = %.6f.\n",
-            std::chrono::duration<double>(Clock::now() - setup_start).count());
+    const double setup_seconds = std::chrono::duration<double>(Clock::now() - setup_start).count();
+    fprintf(stderr, "Setup seconds = %.6f.\n", setup_seconds);
+
+    const bool stream_mode = std::getenv("COLLATZ_STREAM") && atoi(std::getenv("COLLATZ_STREAM"));
+#if ARU_SHARD_WORDS
+    if (const char* slots = std::getenv("COLLATZ_SLOTS")) {
+        SHARD_SLOT_COUNT = size_t(std::max(1, atoi(slots)));
+    } else if (stream_mode) {
+        SHARD_SLOT_COUNT = ARU_SHARD_SLOTS + 16;
+    }
+#endif
+    if (stream_mode) {
+#if ARU_STREAM_CAPABLE
+        const char* threads_env = std::getenv("COLLATZ_THREADS");
+        const int status = run_stream(d_flat, d_flatmod9sieve,
+                                      threads_env ? u32(std::max(1, atoi(threads_env))) : 1, setup_seconds);
+        CUDA_CHECK(cudaFree(d_flat));
+        CUDA_CHECK(cudaFree(d_flatmod9sieve));
+        return status;
+#else
+        fprintf(stderr, "COLLATZ_STREAM needs 5- or 6-word shard records (ARU_SHARD_WORDS)\n");
+        return EXIT_FAILURE;
+#endif
+    }
 
     const bool report_cases = std::getenv("ARU_CASE_REPORT") != nullptr;
     // Root-local records require the root to remain fixed until retirement.
@@ -408,20 +505,12 @@ int main() {
     std::string line;
     while (std::getline(std::cin, line)) {
         if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
-        std::istringstream input(line);
-        u64 base, k, odd_steps, doubleeven, even_steps;
-        u128 value;
-        std::string value_text, extra;
-        if (!(input >> base >> k >> odd_steps >> value_text >> doubleeven >> even_steps) ||
-            (input >> extra) || k < 2 || k > MAXBITSINITIAL ||
-            odd_steps > k || doubleeven > 2 || even_steps > k ||
-            !parse_state(value_text, value) || value == 0 || value > THREEPOWERS[odd_steps] ||
-            (ARU_SHARD_WORDS == 4 && k + 32 < MAXBITSINITIAL) ||
-            (k < 64 && base >= (u64(1) << k))) {
+        Task c;
+        if (!parse_case(line, c)) {
             fprintf(stderr, "Invalid input on case line %zu\n", cases.size() + 1);
             return EXIT_FAILURE;
         }
-        cases.push_back({base, u32(k), u32(odd_steps), value, u32(doubleeven), u32(even_steps)});
+        cases.push_back(c);
     }
 
     // COLLATZ_THREADS host threads (default 1) each run search1 and feed the GPU through
@@ -434,31 +523,6 @@ int main() {
         fprintf(stderr, "COLLATZ_THREADS > 1 needs root-independent records and no ARU_CASE_REPORT\n");
         return EXIT_FAILURE;
     }
-
-    // Launch every partial batch of one worker and wait for all of its GPU work.
-    auto finish_worker = [&](PrecomputedData& w) {
-        u64 launches = 0;
-#if ARU_GPU_EXPAND
-        launches += submit_expand_batch(&w, d_flat, d_flatmod9sieve);
-#endif
-        for (u32 group = 0; group < 16; ++group) {
-            launches += launchkernel(&w, group, d_flat, d_flatmod9sieve, THREEPOWEROFFSET + group);
-        }
-#if ARU_SHARD_WORDS
-        finish_shard_case(&w);
-#endif
-        return launches;
-    };
-    auto release_worker = [&](PrecomputedData& w) {
-#if ARU_REUSE_BUFFERS
-        if (w.batch_input) CUDA_CHECK(cudaFree(w.batch_input));
-        if (w.batch_hash) CUDA_CHECK(cudaFree(w.batch_hash));
-        w.batch_input = nullptr; w.batch_hash = nullptr;
-#endif
-#if ARU_SHARD_WORDS
-        destroy_shard_pipeline(&w);
-#endif
-    };
 
     u64 total_launches = 0;
     u64 total_spot_checks = 0;
@@ -483,7 +547,7 @@ int main() {
                                    c.doubleeven, c.numevens, &data, d_flat, d_flatmod9sieve);
             ++case_index;
             if (flush_cases) {
-                launches += finish_worker(data);
+                launches += finish_worker(data, d_flat, d_flatmod9sieve);
                 total_spot_checks += data.spot_check_count;
                 total_hash ^= data.complete_hash;
                 if (report_cases) {
@@ -501,7 +565,7 @@ int main() {
             total_launches += launches;
         }
         if (!flush_cases) {
-            total_launches += finish_worker(data);
+            total_launches += finish_worker(data, d_flat, d_flatmod9sieve);
             total_spot_checks = data.spot_check_count;
             total_hash = data.complete_hash;
         }
@@ -543,7 +607,7 @@ int main() {
                     launches[i] += search1(t.base, t.sigfig, t.threepower, PrefixValue(t.number),
                                            t.doubleeven, t.numevens, &w, d_flat, d_flatmod9sieve);
                 }
-                launches[i] += finish_worker(w);
+                launches[i] += finish_worker(w, d_flat, d_flatmod9sieve);
                 release_worker(w);
             });
         }
@@ -1038,6 +1102,8 @@ u64 search1(u128 base, //n0
         if (bigindex >= 16) {
             if constexpr (MAXBITS == 72) ++data->shard_cpu_prefixes;
             data->complete_hash ^= search2(base, threepower, number, data, bigindex);
+            ++data->stream_prefixes;
+            STREAM_PROGRESS.fetch_add(1, std::memory_order_relaxed);
             return 0;
         }
         if constexpr (MAXBITS == 72) ++data->shard_gpu_prefixes;
@@ -1245,6 +1311,15 @@ u64 launchkernel(PrecomputedData* data,
 #endif
 }
 
+// A cutoff start found on the CPU: to the stream sink, or as hex on stdout.
+static void report_cpu_cutoff(PrecomputedData* data, u128 base) {
+    if (data->cutoff_sink) {
+        data->cutoff_sink->insert(data->cutoff_sink->end(), {u32(base), u32(base >> 32), u32(base >> 64)});
+    } else {
+        printf("%lX%016lX\n", (u64)(base >> 64), (u64)base);
+    }
+}
+
 // search2 and search3 do the same as compute_kernel in the case where
 // threepower is too big for our 16 precomputed bitvectors. This case
 // is rare. We also use these for spot checking the hash.
@@ -1301,7 +1376,7 @@ u32 search3(u128 base, u128 number, PrecomputedData* data) {
                 u32 a = ctzu32(~(u32)n | (1u << 8));
                 n = THREEPOWERSU32[a] * (n >> a) + THREEPOWERSU32[a] - 1;
                 if (n + 1 >= LARGENUMBERCUTOFF) {
-                    if (data->report_cutoffs) printf("%lX%016lX\n", (u64)(base >> 64), (u64)base);
+                    if (data->report_cutoffs) report_cpu_cutoff(data, base);
                     n = 1;
                 }
                 u32 b = ctzu32((u32)n | (1ul << 31));
@@ -1330,9 +1405,7 @@ u32 search3(u128 base, u128 number, PrecomputedData* data) {
         number = THREEPOWERSU32[a] * (number >> a);
 
         if (number >= LARGENUMBERCUTOFF) {
-            if (data->report_cutoffs) {
-                printf("%lX%016lX\n", (u64)(base >> 64), (u64)base);
-            }
+            if (data->report_cutoffs) report_cpu_cutoff(data, base);
             number = 2;
         }
 
@@ -1344,9 +1417,7 @@ u32 search3(u128 base, u128 number, PrecomputedData* data) {
         number = THREEPOWERSU32[a] * (number >> a);
 
         if (number >= LARGENUMBERCUTOFF) {
-            if (data->report_cutoffs) {
-                printf("%lX%016lX\n", (u64)(base >> 64), (u64)base);
-            }
+            if (data->report_cutoffs) report_cpu_cutoff(data, base);
             number = 2;
         }
 

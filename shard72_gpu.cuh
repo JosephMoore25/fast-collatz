@@ -143,6 +143,15 @@ __device__ __forceinline__ bool shard_less(const ShardTrajectory& n, ShardStart 
     return borrow != 0;
 }
 
+// n < 2^G for 64 < G < 128. __funnelshift_r masks its shift to 5 bits, so above 96 bits
+// test the top word alone.
+template <u32 G>
+__device__ __forceinline__ bool shard_below(const ShardTrajectory& n) {
+    static_assert(G > 64 && G < 128);
+    if constexpr (G <= 96) return __funnelshift_r(n.hi, n.top, G - 64) == 0;
+    else return (n.top >> (G - 96)) == 0;
+}
+
 // One run of odd steps, then one run of even steps. CHECK tests for the cutoff.
 template <bool CHECK>
 __device__ __forceinline__ void shard_pair(ShardTrajectory& n, u32& cutoff) {
@@ -179,9 +188,9 @@ __device__ __forceinline__ void shard_pair(ShardTrajectory& n, u32& cutoff) {
 __device__ __forceinline__ bool shard_checkpoint(ShardTrajectory& n, ShardStart limit,
                                                u32& hash, u32& cutoff) {
     // Each pair multiplies n + 1 by at most (3/2)^8 before its even steps, so
-    // from n < 2^90 two pairs stay below the cutoff: 657 * 2^90 < 2^100.
-    static_assert(CUTOFFPOWER == 100 && U32LARGENUMBERCUTOFF == 16);
-    if (__funnelshift_r(n.hi, n.top, 26) == 0) {
+    // from n < 2^(C-10) two pairs stay below the cutoff: 657 * 2^(C-10) < 2^C.
+    static_assert(U32LARGENUMBERCUTOFF == 1u << (CUTOFFPOWER - 96));
+    if (shard_below<CUTOFFPOWER - 10>(n)) {
         shard_pair<false>(n, cutoff);
         shard_pair<false>(n, cutoff);
     } else {
@@ -336,7 +345,7 @@ __device__ __forceinline__ bool shard_step(ShardState& st, const JumpSlot* jt, u
     ShardTrajectory& n = st.n;
     ShardStart limit = st.limit.descent;
 #if ARU_JUMP_NARROW
-    if (__funnelshift_r(n.hi, n.top, JUMP_NARROW_BITS - 64) == 0) {
+    if (shard_below<JUMP_NARROW_BITS>(n)) {
         // n < 2^JUMP_NARROW_BITS: n.top is 0 and stays 0 (see jump_narrow_bits).
         const u32 m = slot_power(st.e, jt);
         const u32 c = jump_value(slot_entry(st.e));
@@ -358,7 +367,7 @@ __device__ __forceinline__ bool shard_step(ShardState& st, const JumpSlot* jt, u
         return shard_less3(n, limit);
     }
 #endif
-    if (__funnelshift_r(n.hi, n.top, JUMP_GUARD_BITS - 64) == 0) {
+    if (shard_below<JUMP_GUARD_BITS>(n)) {
         const u32 m = slot_power(st.e, jt);
         const u32 c = jump_value(slot_entry(st.e));
         const u32 x0 = __funnelshift_r(n.lo, n.mid, JUMP_K);

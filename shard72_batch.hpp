@@ -7,6 +7,10 @@
 #endif
 
 constexpr size_t SHARD_BUFFER_WORDS = size_t(ARU_SHARD_WORDS) * BATCHSIZE;
+// Pipeline slots per host thread: ARU_SHARD_SLOTS, or COLLATZ_SLOTS. Stream mode adds 16,
+// so that at a unit boundary a thread hands over its (up to 16) partial batches without
+// waiting for its own earlier batches.
+static size_t SHARD_SLOT_COUNT = ARU_SHARD_SLOTS;
 
 // Whole-batch spot checks replay an entire batch on the CPU (about 2 s for 1M
 // prefixes). They run on a background thread, so the worker that retired the batch
@@ -24,6 +28,7 @@ struct SpotChecker {
     std::thread thread;
     bool stopping = false;
     std::atomic<u64> completed{0};
+    std::atomic<u64> submitted{0}; // jobs queued so far; checks run in this order
     PrecomputedData scratch{}; // search2 only needs report_cutoffs from it
 
     void run() {
@@ -61,6 +66,7 @@ struct SpotChecker {
             std::lock_guard<std::mutex> lock(mutex);
             if (!thread.joinable()) thread = std::thread([this] { run(); });
             jobs.push_back(std::move(job));
+            ++submitted;
         }
         ready.notify_one();
     }
@@ -104,6 +110,7 @@ struct ShardBatch {
     u32 sample_first = 0;
     u32 sample_count = 0;
     bool whole_check = false;
+    StreamUnit* owner = nullptr; // stream mode: the unit this batch's records belong to
 #if ARU_GPU_EXPAND
     // An expand batch: nodes for expand_kernel, whose leaves stay on the GPU.
     bool expanded = false;
@@ -126,7 +133,7 @@ struct ShardBatch {
         CUDA_CHECK(cudaMalloc(&input, SHARD_BUFFER_WORDS * sizeof(u32)));
         CUDA_CHECK(cudaMalloc(&output, sizeof(pageable_output)));
         CUDA_CHECK(cudaMalloc(&cutoffs, size_t(capacity) * sizeof(ShardStart)));
-        if constexpr (ARU_SHARD_SLOTS > 1) {
+        if (SHARD_SLOT_COUNT > 1) {
             CUDA_CHECK(cudaMallocHost(&pinned_output, sizeof(pageable_output)));
         }
     }
@@ -160,10 +167,11 @@ struct ShardBatch {
 };
 
 struct ShardPipeline {
-    std::array<ShardBatch, ARU_SHARD_SLOTS> slots;
+    std::vector<ShardBatch> slots; // never resized after construction (ShardBatch owns CUDA resources)
     size_t next = 0;
     u32* flat;
     u32* mod9;
+    ShardPipeline(u32* flat, u32* mod9) : slots(SHARD_SLOT_COUNT), flat(flat), mod9(mod9) {}
 };
 
 #ifndef ARU_SHARD_WAVES
@@ -247,9 +255,30 @@ static u32 shard_reference(PrecomputedData* data, const u32* record, u32 group) 
 
 static void retire_shard_batch(ShardPipeline& pipeline, ShardBatch& batch, PrecomputedData* data) {
     if (batch.words == 0) return;
+#if ARU_STREAM_CAPABLE
+    // Stream mode: everything this batch yields, including the hashes and cutoffs of an
+    // expand batch's CPU leaves, belongs to batch.owner, which the worker may have left by
+    // now. Collect it apart from the worker's own running totals.
+    StreamUnit* const owner = batch.owner;
+    batch.owner = nullptr;
+    std::vector<u32> owned_cutoffs;
+    std::vector<u32>* const worker_sink = data->cutoff_sink;
+    const u32 worker_hash = data->complete_hash;
+    if (owner) {
+        data->cutoff_sink = &owned_cutoffs;
+        data->complete_hash = 0;
+    }
+#endif
 #if ARU_HOST_ONLY
     // Measurement build: the GPU did nothing, so there is no hash, check or cutoff to read.
     batch.words = 0;
+#if ARU_STREAM_CAPABLE
+    if (owner) {
+        data->cutoff_sink = worker_sink;
+        data->complete_hash = worker_hash;
+        stream_batch_retired(owner, 0, 0, owned_cutoffs, 0);
+    }
+#endif
     return;
 #endif
     CUDA_CHECK(cudaStreamSynchronize(batch.stream));
@@ -335,6 +364,7 @@ static void retire_shard_batch(ShardPipeline& pipeline, ShardBatch& batch, Preco
     // only on the GPU (copied back only for the checks that need them).
     const u32* records = batch.records;
     u32 prefixes = u32(batch.words / ARU_SHARD_WORDS);
+    u64 retired = prefixes; // prefixes of this batch, including CPU leaves of an expand batch
     std::vector<u32> fetched;
 #if ARU_GPU_EXPAND
     if (expanded) {
@@ -342,6 +372,7 @@ static void retire_shard_batch(ShardPipeline& pipeline, ShardBatch& batch, Preco
         for (u32 n : seg_count) prefixes += n;
         data->shard_gpu_prefixes += prefixes;
         data->expand_leaves += prefixes;
+        retired = u64(prefixes) + cpu_count;
         // Samples past the end of the leaves were not taken.
         batch.sample_count = batch.sample_first < prefixes
                            ? std::min(batch.sample_count, prefixes - batch.sample_first) : 0;
@@ -397,9 +428,27 @@ static void retire_shard_batch(ShardPipeline& pipeline, ShardBatch& batch, Preco
         std::vector<ShardStart> starts(cutoff_count);
         CUDA_CHECK(cudaMemcpy(starts.data(), batch.cutoffs, starts.size() * sizeof(ShardStart),
                               cudaMemcpyDeviceToHost));
-        for (ShardStart start : starts) printf("%X%08X%08X\n", start.hi, start.mid, start.lo);
+        if (data->cutoff_sink) {
+            for (ShardStart start : starts) data->cutoff_sink->insert(data->cutoff_sink->end(), {start.lo, start.mid, start.hi});
+        } else {
+            for (ShardStart start : starts) printf("%X%08X%08X\n", start.hi, start.mid, start.lo);
+        }
     }
     data->complete_hash ^= hash;
+    STREAM_PROGRESS.fetch_add(retired, std::memory_order_relaxed);
+#if ARU_STREAM_CAPABLE
+    if (owner) {
+        const u32 owned_hash = data->complete_hash;
+        data->cutoff_sink = worker_sink;
+        data->complete_hash = worker_hash;
+        // After any whole-batch check of this batch was queued, so the unit waits for it.
+        stream_batch_retired(owner, owned_hash, retired, owned_cutoffs, SPOT_CHECKER.submitted.load());
+    } else {
+        data->stream_prefixes += retired;
+    }
+#else
+    data->stream_prefixes += retired;
+#endif
     batch.words = 0;
 #if ARU_GPU_EXPAND
     batch.expanded = false;
@@ -408,11 +457,15 @@ static void retire_shard_batch(ShardPipeline& pipeline, ShardBatch& batch, Preco
 
 static u64 submit_shard_batch(PrecomputedData* data, u32 group, u32* flat, u32* mod9, u32 threepower) {
     if (data->fill_words[group] == 0) return 0;
-    if (!data->shard_pipeline) data->shard_pipeline = new ShardPipeline{{}, 0, flat, mod9};
+    if (!data->shard_pipeline) data->shard_pipeline = new ShardPipeline(flat, mod9);
     auto& pipeline = *data->shard_pipeline;
     auto& batch = pipeline.slots[pipeline.next];
     retire_shard_batch(pipeline, batch, data);
     batch.initialize();
+#if ARU_STREAM_CAPABLE
+    batch.owner = data->stream_owner;
+    if (batch.owner) stream_batch_opened(batch.owner);
+#endif
     // Hand the filled buffer to the slot; search1 allocates a fresh one when needed.
     std::swap(batch.records, data->fill[group]);
     batch.words = data->fill_words[group];
@@ -442,7 +495,7 @@ static u64 submit_shard_batch(PrecomputedData* data, u32 group, u32* flat, u32* 
                                cudaMemcpyHostToDevice, batch.stream));
     enqueue_shard_kernel(pipeline, batch, data);
     pipeline.next = (pipeline.next + 1) % pipeline.slots.size();
-    if constexpr (ARU_SHARD_SLOTS == 1) retire_shard_batch(pipeline, batch, data);
+    if (pipeline.slots.size() == 1) retire_shard_batch(pipeline, batch, data);
     return 1;
 }
 
@@ -450,12 +503,16 @@ static u64 submit_shard_batch(PrecomputedData* data, u32 group, u32* flat, u32* 
 // Hands the filled node buffer (data->expand_fill) to the next pipeline slot.
 static u64 submit_expand_batch(PrecomputedData* data, u32* flat, u32* mod9) {
     if (data->expand_count == 0) return 0;
-    if (!data->shard_pipeline) data->shard_pipeline = new ShardPipeline{{}, 0, flat, mod9};
+    if (!data->shard_pipeline) data->shard_pipeline = new ShardPipeline(flat, mod9);
     auto& pipeline = *data->shard_pipeline;
     auto& batch = pipeline.slots[pipeline.next];
     retire_shard_batch(pipeline, batch, data);
     batch.initialize();
     batch.initialize_expand();
+#if ARU_STREAM_CAPABLE
+    batch.owner = data->stream_owner;
+    if (batch.owner) stream_batch_opened(batch.owner);
+#endif
     std::swap(batch.node_records, data->expand_fill);
     batch.expanded = true;
     batch.nodes = data->expand_count;
@@ -493,7 +550,7 @@ static u64 submit_expand_batch(PrecomputedData* data, u32* flat, u32* mod9) {
                                cudaMemcpyHostToDevice, batch.stream));
     enqueue_expand_batch(pipeline, batch, data);
     pipeline.next = (pipeline.next + 1) % pipeline.slots.size();
-    if constexpr (ARU_SHARD_SLOTS == 1) retire_shard_batch(pipeline, batch, data);
+    if (pipeline.slots.size() == 1) retire_shard_batch(pipeline, batch, data);
     return 1;
 }
 #endif

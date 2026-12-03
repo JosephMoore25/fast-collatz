@@ -1,0 +1,21 @@
+# One NVIDIA B200 (sm_100), whole range ("3 2 2 9 1 0"), one process, wall time including
+# setup, one run each, 3 Dec 2026. "pruned" is -DARU_PRUNED=1 (B=32, K=13, merge exits,
+# mod 81, C=100) without the fast kernel flags; "step" is the step kernel with the original
+# rules (ARU_PRUNED=0). Pruned hashes for N=45-52 match the RTX 5070 Ti runs; N=53-60 come
+# from this run only.
+N=45 pruned WALL 6.4 hash=514C342E step WALL 3.2
+N=46 pruned WALL 6.0 hash=1BAC25C4 step WALL 4.5
+N=47 pruned WALL 7.4 hash=1B63FBDD step WALL 5.2
+N=48 pruned WALL 7.4 hash=7BC63FA5 step WALL 7.2
+N=49 pruned WALL 9.4 hash=B53548AB step WALL 11.1
+N=50 pruned WALL 13.3 hash=4DE73A37 step WALL 18.9
+N=51 pruned WALL 20.7 hash=9F9E47A5 step WALL 32.5
+N=52 pruned WALL 33.5 hash=4471B1B3 step WALL 60.4
+N=53 pruned WALL 60.1 hash=F74E083D step WALL 126
+N=54 pruned WALL 108 hash=4FA9555A step WALL 210
+N=55 pruned WALL 204 hash=66EBDE69 step WALL 396
+N=56 pruned WALL 378 hash=5591EB4D step WALL 744
+N=57 pruned WALL 702 hash=9885B8D8 step WALL 1398
+N=58 pruned WALL 1356 hash=A323BEB7 step WALL 2676
+N=59 pruned WALL 2490 hash=D4E6A616 step WALL 5004
+N=60 pruned WALL 4788 hash=7EB3EF4E step WALL 9576

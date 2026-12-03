@@ -2,3 +2,7 @@ __pycache__/
 /build/
 /logs/
 /collatz_cudav7
+/checks/
+/runs/
+/sweep-*/
+/hero-bin/

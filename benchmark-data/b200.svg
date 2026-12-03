@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="440" viewBox="0 0 760 440" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<rect width="760" height="440" fill="#ffffff"/>
+<text x="70" y="24" font-size="15" font-weight="600" fill="#1f1f1f">Time to verify every n &lt; 2^N on one B200</text>
+<text x="70" y="42" font-size="12" fill="#6b6b6b">Whole range, one process, wall time including setup, log scale. Each extra bit costs about 1.87x; lower is better.</text>
+<line x1="70" y1="64" x2="88" y2="64" stroke="#f47230" stroke-width="2"/>
+<circle cx="79" cy="64" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="94" y="68" font-size="12" fill="#1f1f1f">Pruned build</text>
+<line x1="206" y1="64" x2="224" y2="64" stroke="#00b894" stroke-width="2"/>
+<circle cx="215" cy="64" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<text x="230" y="68" font-size="12" fill="#1f1f1f">Step kernel, original rules</text>
+<line x1="70" y1="331.8" x2="640" y2="331.8" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="335.8" font-size="11" fill="#6b6b6b" text-anchor="end">10 s</text>
+<line x1="70" y1="273.7" x2="640" y2="273.7" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="277.7" font-size="11" fill="#6b6b6b" text-anchor="end">1 min</text>
+<line x1="70" y1="199.1" x2="640" y2="199.1" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="203.1" font-size="11" fill="#6b6b6b" text-anchor="end">10 min</text>
+<line x1="70" y1="141.0" x2="640" y2="141.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="145.0" font-size="11" fill="#6b6b6b" text-anchor="end">1 h</text>
+<line x1="70" y1="384" x2="640" y2="384" stroke="#b0b0b0" stroke-width="1"/>
+<text x="90.0" y="402" font-size="11" fill="#6b6b6b" text-anchor="middle">45</text>
+<text x="125.3" y="402" font-size="11" fill="#6b6b6b" text-anchor="middle">46</text>
+<text x="160.7" y="402" font-size="11" fill="#6b6b6b" text-anchor="middle">47</text>
+<text x="196.0" y="402" font-size="11" fill="#6b6b6b" text-anchor="middle">48</text>
+<text x="231.3" y="402" font-size="11" fill="#6b6b6b" text-anchor="middle">49</text>
+<text x="266.7" y="402" font-size="11" fill="#6b6b6b" text-anchor="middle">50</text>
+<text x="302.0" y="402" font-size="11" fill="#6b6b6b" text-anchor="middle">51</text>
+<text x="337.3" y="402" font-size="11" fill="#6b6b6b" text-anchor="middle">52</text>
+<text x="372.7" y="402" font-size="11" fill="#6b6b6b" text-anchor="middle">53</text>
+<text x="408.0" y="402" font-size="11" fill="#6b6b6b" text-anchor="middle">54</text>
+<text x="443.3" y="402" font-size="11" fill="#6b6b6b" text-anchor="middle">55</text>
+<text x="478.7" y="402" font-size="11" fill="#6b6b6b" text-anchor="middle">56</text>
+<text x="514.0" y="402" font-size="11" fill="#6b6b6b" text-anchor="middle">57</text>
+<text x="549.3" y="402" font-size="11" fill="#6b6b6b" text-anchor="middle">58</text>
+<text x="584.7" y="402" font-size="11" fill="#6b6b6b" text-anchor="middle">59</text>
+<text x="620.0" y="402" font-size="11" fill="#6b6b6b" text-anchor="middle">60</text>
+<text x="355" y="422" font-size="12" fill="#6b6b6b" text-anchor="middle">N</text>
+<polyline points="90.0,346.3 125.3,348.4 160.7,341.6 196.0,341.6 231.3,333.8 266.7,322.6 302.0,308.2 337.3,292.6 372.7,273.7 408.0,254.7 443.3,234.0 478.7,214.0 514.0,194.0 549.3,172.6 584.7,152.9 620.0,131.7" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="90.0" cy="346.3" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>Pruned build, N=45: 6.4 s</title></circle>
+<circle cx="125.3" cy="348.4" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>Pruned build, N=46: 6 s</title></circle>
+<circle cx="160.7" cy="341.6" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>Pruned build, N=47: 7.4 s</title></circle>
+<circle cx="196.0" cy="341.6" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>Pruned build, N=48: 7.4 s</title></circle>
+<circle cx="231.3" cy="333.8" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>Pruned build, N=49: 9.4 s</title></circle>
+<circle cx="266.7" cy="322.6" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>Pruned build, N=50: 13.3 s</title></circle>
+<circle cx="302.0" cy="308.2" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>Pruned build, N=51: 20.7 s</title></circle>
+<circle cx="337.3" cy="292.6" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>Pruned build, N=52: 33.5 s</title></circle>
+<circle cx="372.7" cy="273.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>Pruned build, N=53: 60.1 s</title></circle>
+<circle cx="408.0" cy="254.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>Pruned build, N=54: 108 s</title></circle>
+<circle cx="443.3" cy="234.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>Pruned build, N=55: 204 s</title></circle>
+<circle cx="478.7" cy="214.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>Pruned build, N=56: 378 s</title></circle>
+<circle cx="514.0" cy="194.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>Pruned build, N=57: 702 s</title></circle>
+<circle cx="549.3" cy="172.6" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>Pruned build, N=58: 1356 s</title></circle>
+<circle cx="584.7" cy="152.9" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>Pruned build, N=59: 2490 s</title></circle>
+<circle cx="620.0" cy="131.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>Pruned build, N=60: 4788 s</title></circle>
+<polyline points="90.0,368.8 125.3,357.7 160.7,353.0 196.0,342.5 231.3,328.4 266.7,311.2 302.0,293.6 337.3,273.5 372.7,249.7 408.0,233.1 443.3,212.5 478.7,192.1 514.0,171.6 549.3,150.6 584.7,130.3 620.0,109.2" fill="none" stroke="#00b894" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="90.0" cy="368.8" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>Step kernel, original rules, N=45: 3.2 s</title></circle>
+<circle cx="125.3" cy="357.7" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>Step kernel, original rules, N=46: 4.5 s</title></circle>
+<circle cx="160.7" cy="353.0" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>Step kernel, original rules, N=47: 5.2 s</title></circle>
+<circle cx="196.0" cy="342.5" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>Step kernel, original rules, N=48: 7.2 s</title></circle>
+<circle cx="231.3" cy="328.4" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>Step kernel, original rules, N=49: 11.1 s</title></circle>
+<circle cx="266.7" cy="311.2" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>Step kernel, original rules, N=50: 18.9 s</title></circle>
+<circle cx="302.0" cy="293.6" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>Step kernel, original rules, N=51: 32.5 s</title></circle>
+<circle cx="337.3" cy="273.5" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>Step kernel, original rules, N=52: 60.4 s</title></circle>
+<circle cx="372.7" cy="249.7" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>Step kernel, original rules, N=53: 126 s</title></circle>
+<circle cx="408.0" cy="233.1" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>Step kernel, original rules, N=54: 210 s</title></circle>
+<circle cx="443.3" cy="212.5" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>Step kernel, original rules, N=55: 396 s</title></circle>
+<circle cx="478.7" cy="192.1" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>Step kernel, original rules, N=56: 744 s</title></circle>
+<circle cx="514.0" cy="171.6" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>Step kernel, original rules, N=57: 1398 s</title></circle>
+<circle cx="549.3" cy="150.6" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>Step kernel, original rules, N=58: 2676 s</title></circle>
+<circle cx="584.7" cy="130.3" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>Step kernel, original rules, N=59: 5004 s</title></circle>
+<circle cx="620.0" cy="109.2" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>Step kernel, original rules, N=60: 9576 s</title></circle>
+<text x="630.0" y="135.7" font-size="12" fill="#1f1f1f">1.33 h</text>
+<text x="630.0" y="113.2" font-size="12" fill="#1f1f1f">2.66 h</text>
+<text x="90.0" y="244.0" font-size="11" fill="#6b6b6b">Below N=49 the pruned</text>
+<text x="90.0" y="258.0" font-size="11" fill="#6b6b6b">build's ~4 s setup dominates</text>
+</svg>
