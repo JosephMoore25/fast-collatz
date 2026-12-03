@@ -1,0 +1,50 @@
+[
+  {
+    "sample": "quick",
+    "gpu_prefixes": 101062388,
+    "cases": 8,
+    "main": {
+      "seconds": 5.270230589001585,
+      "hash": "9BFD0286",
+      "launches": 1578
+    },
+    "cutoff_starts": 8637,
+    "branch": {
+      "seconds": 4.385512527000174,
+      "hash": "9BFD0286",
+      "launches": 136
+    }
+  },
+  {
+    "sample": "medium",
+    "gpu_prefixes": 1022437728,
+    "cases": 6,
+    "main": {
+      "seconds": 23.162671595000575,
+      "hash": "21740E1B",
+      "launches": 15636
+    },
+    "cutoff_starts": 100486,
+    "branch": {
+      "seconds": 14.932965252999566,
+      "hash": "21740E1B",
+      "launches": 1014
+    }
+  },
+  {
+    "sample": "large",
+    "gpu_prefixes": 1402808252,
+    "cases": 12,
+    "main": {
+      "seconds": 28.637591668000823,
+      "hash": "AE68CF5A",
+      "launches": 21442
+    },
+    "cutoff_starts": 121290,
+    "branch": {
+      "seconds": 18.519916059000025,
+      "hash": "AE68CF5A",
+      "launches": 1378
+    }
+  }
+]

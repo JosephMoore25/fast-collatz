@@ -1,6 +1,6 @@
 /*
  Compile with something like
- "nvcc -std=c++17 -O3 -arch=sm_86 -maxrregcount=34 -o collatz_cudav7 collatz_cudav7.cu".
+ "nvcc -std=c++17 -O3 -arch=sm_100 -o collatz_cudav7 collatz_cudav7.cu".
  Adjust -arch according to your GPU.
  Adjust MAXBITS and CUTOFFPOWER as appropriate. As written, we need CUTOFFPOWER >= 96.
  Run with "echo "3 2 2 9 1 0" | ./collatz_cudav7" for a complete calculation, or
@@ -14,6 +14,8 @@
 
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <cinttypes>
+#include <type_traits>
 #include <array>
 #include <iostream>
 #include <vector>
@@ -40,18 +42,96 @@ using u128 = __uint128_t;
 
 // Adjust MAXBITS and CUTOFFPOWER to your liking before compiling.
 // Experiment with the remaining constants at your own risk.
-const u32 MAXBITS = 45;
+#ifndef ARU_MAXBITS
+#define ARU_MAXBITS 45
+#endif
+#ifndef ARU_STREAM_MASKS
+#define ARU_STREAM_MASKS 1
+#endif
+#ifndef ARU_REUSE_BUFFERS
+#define ARU_REUSE_BUFFERS 1
+#endif
+#ifndef ARU_THREADS
+#define ARU_THREADS 256
+#endif
+#ifndef ARU_BATCHSIZE
+#define ARU_BATCHSIZE (1u << 20)
+#endif
+#ifndef ARU_NARROW96
+#define ARU_NARROW96 0
+#endif
+#ifndef ARU_NARROW_MAX_BITS
+#define ARU_NARROW_MAX_BITS 86
+#endif
+#ifndef ARU_LANE_CUTOFF
+#define ARU_LANE_CUTOFF 0
+#endif
+#ifndef ARU_LOOKAHEAD_ORDER
+#define ARU_LOOKAHEAD_ORDER 0
+#endif
+#ifndef ARU_PREFIX_CHECK_EVERY
+#define ARU_PREFIX_CHECK_EVERY 64
+#endif
+#ifndef ARU_FORCE_SPOTCHECK
+#define ARU_FORCE_SPOTCHECK 0
+#endif
+#ifndef ARU_COMPACT_PREFIX
+#define ARU_COMPACT_PREFIX 0
+#endif
+#ifndef ARU_RESTRICT_POINTERS
+#define ARU_RESTRICT_POINTERS 1
+#endif
+#ifndef ARU_MIN_BLOCKS
+#define ARU_MIN_BLOCKS 0
+#endif
+#if ARU_RESTRICT_POINTERS
+#define ARU_RESTRICT __restrict__
+#else
+#define ARU_RESTRICT
+#endif
+#ifndef ARU_SHARD_WORDS
+#define ARU_SHARD_WORDS 5
+#endif
+#ifndef ARU_SHARD_KERNEL
+#define ARU_SHARD_KERNEL 2
+#endif
+#ifndef ARU_SHARD_SLOTS
+#define ARU_SHARD_SLOTS 3
+#endif
+#ifndef ARU_SHARD_CUTOFF_CAPACITY
+#define ARU_SHARD_CUTOFF_CAPACITY 4096
+#endif
+#ifndef ARU_SHARD_CURSOR_REUSE
+#define ARU_SHARD_CURSOR_REUSE 0
+#endif
+#ifndef ARU_SHARD_POWER_LUT
+#define ARU_SHARD_POWER_LUT 0
+#endif
+const u32 MAXBITS = ARU_MAXBITS;
+static_assert(!ARU_SHARD_WORDS || (!ARU_COMPACT_PREFIX && !ARU_LOOKAHEAD_ORDER));
+static_assert(!ARU_SHARD_WORDS || (ARU_SHARD_WORDS == 4 || ARU_SHARD_WORDS == 5 || ARU_SHARD_WORDS == 8));
+static_assert(ARU_SHARD_SLOTS > 0 && ARU_SHARD_CUTOFF_CAPACITY > 0);
 const u32 CUTOFFPOWER = 100;
 const u128 LARGENUMBERCUTOFF = (u128)1 << CUTOFFPOWER;
 const u32 U32LARGENUMBERCUTOFF = (u32)1 << (CUTOFFPOWER - 96);
 const u32 STEPSIZEINITIAL = 24;
 const u32 LASTBITS = 10;
-const u32 BATCHSIZE = (1 << 16);
+const u32 BATCHSIZE = ARU_BATCHSIZE;
+static_assert(BATCHSIZE > 0);
 const u32 NUMERATOR = 306; // NUMERATOR / DENOMINATOR is a rational
                            // approximation to log(2)/log(3)
 const u32 DENOMINATOR = 485;
 const u32 LASTBITSTEPS = ((1 << LASTBITS) + 31)/32;
 const u32 HASHTABLESIZE = 256;
+const u32 PREFIX_WORDS = ARU_COMPACT_PREFIX ? 4 : 8;
+const u32 PREFIX_DEPTH = MAXBITS - LASTBITS;
+using PrefixValue = std::conditional_t<ARU_COMPACT_PREFIX && PREFIX_DEPTH <= 40, u64, u128>;
+// 3^41 fits in 65 bits. Its high bit uses one spare bit in the base word.
+const u32 COMPACT_HIGH_BIT = 31;
+const u32 COMPACT_BASE_MASK = (1u << COMPACT_HIGH_BIT) - 1;
+static_assert(!ARU_COMPACT_PREFIX || (PREFIX_DEPTH <= 41 && !ARU_LOOKAHEAD_ORDER));
+const u32 SAMPLED_PREFIXES = ARU_PREFIX_CHECK_EVERY ? 4 : 0;
+const u32 HASH_WORDS = HASHTABLESIZE + SAMPLED_PREFIXES;
 const u32 SPOTCHECKFREQUENCY = 10000; // How often we run a check on the CPU
 
 constexpr u32 THREEPOWERSU32[17] = {1, 3, 9, 27, 81, 243, 729, 2187, 6561,
@@ -70,8 +150,10 @@ u128 THREEPOWERS[80]; // Initialised in main()
 
 // Setup the random engine once at the start of your program
 std::random_device rd;
-std::mt19937 gen(rd());
+std::mt19937 gen(41439u);
 std::uniform_int_distribution<> dis(1, SPOTCHECKFREQUENCY);
+
+struct ShardPipeline;
 
 struct PrecomputedData {
     std::array<std::vector<u32>, 16> initialbitarray;
@@ -80,11 +162,38 @@ struct PrecomputedData {
     std::array<std::vector<u32>, 16> bigpairvector2;
     u32 complete_hash;
     u32 spot_check_count;
+    u64 prefix_check_count = 0;
+    u64 batch_ordinal = 0;
+    bool report_cutoffs = true;
+    u64 shard_base = 0;
+    u32 shard_depth = 0;
+    u64 shard_gpu_prefixes = 0;
+    u64 shard_cpu_prefixes = 0;
+    u32 shard_retries = 0;
+#if ARU_SHARD_WORDS
+    ShardPipeline* shard_pipeline = nullptr;
+#endif
+#if ARU_REUSE_BUFFERS
+    u32* batch_input = nullptr;
+    u32* batch_hash = nullptr;
+#endif
+#if ARU_LOOKAHEAD_ORDER
+    std::vector<u32> ordered_batch;
+#endif
 };
+
+static void check_cuda(cudaError_t result, const char* operation) {
+    if (result != cudaSuccess) {
+        fprintf(stderr, "%s failed: %s\n", operation, cudaGetErrorString(result));
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+#define CUDA_CHECK(call) check_cuda((call), #call)
 
 // Function declarations
 void precompute(PrecomputedData* data);
-u64 search1(u128 base, u32 sigfig, u32 threepower, u128 number,
+u64 search1(u128 base, u32 sigfig, u32 threepower, PrefixValue number,
             u32 doubleeven, u32 numevens, PrecomputedData* data,
             u32* d_flat, u32* d_flatmod9sieve);
 u32 search2(u128 base, u32 threepower, u128 number, PrecomputedData* data, u32 bigindex);
@@ -92,7 +201,26 @@ u32 search3(u128 base, u128 number, PrecomputedData* data);
 u64 launchkernel(PrecomputedData* data, u32 bigindex, u32* d_flat,
                  u32* d_flatmod9sieve, u32 threepower);
 
+#if ARU_SHARD_WORDS
+static void finish_shard_case(PrecomputedData* data);
+static void destroy_shard_pipeline(PrecomputedData* data);
+#endif
+
+static bool parse_state(const std::string& text, u128& result) {
+    if (text.empty()) return false;
+    result = 0;
+    for (const char digit : text) {
+        if (digit < '0' || digit > '9' || result > (~u128(0) - u32(digit - '0')) / 10) {
+            return false;
+        }
+        result = 10 * result + u32(digit - '0');
+    }
+    return true;
+}
+
 int main() {
+    using Clock = std::chrono::steady_clock;
+    const auto setup_start = Clock::now();
     // We initialise THREEPOWERS. There is probably a way to do it at compile time.
     u128 a = 1; THREEPOWERS[0] = a;
     for (isize i = 1; i < 80; i++) { a *= 3; THREEPOWERS[i] = a; }
@@ -135,14 +263,14 @@ int main() {
                     cols * sizeof(u32));
     }
 
-    cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
+    CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync));
 
     // Allocate device memory
     u32* d_flat;
-    cudaMalloc(&d_flat, flat.size() * sizeof(u32));
+    CUDA_CHECK(cudaMalloc(&d_flat, flat.size() * sizeof(u32)));
 
     // Copy ONCE
-    cudaMemcpy(d_flat, flat.data(), flat.size() * sizeof(u32), cudaMemcpyHostToDevice);
+    CUDA_CHECK(cudaMemcpy(d_flat, flat.data(), flat.size() * sizeof(u32), cudaMemcpyHostToDevice));
 
     // Put mod9sieve on the GPU:
     rows = 9;
@@ -158,44 +286,144 @@ int main() {
 
     // Allocate device memory
     u32* d_flatmod9sieve;
-    cudaMalloc(&d_flatmod9sieve, flatmod9sieve.size() * sizeof(u32));
+    CUDA_CHECK(cudaMalloc(&d_flatmod9sieve, flatmod9sieve.size() * sizeof(u32)));
 
     // Copy ONCE
-    cudaMemcpy(d_flatmod9sieve, flatmod9sieve.data(), flatmod9sieve.size() * sizeof(u32), cudaMemcpyHostToDevice);
+    CUDA_CHECK(cudaMemcpy(d_flatmod9sieve, flatmod9sieve.data(), flatmod9sieve.size() * sizeof(u32), cudaMemcpyHostToDevice));
 
-    // Do search1(3, 2, 2, 9, 1, 0) for initial one. Each input line is one case;
-    // several lines (e.g. a share of cases_tiny) can be processed by one process.
-    u64 numcases = 0;
+    fprintf(stderr, "Setup seconds = %.6f.\n",
+            std::chrono::duration<double>(Clock::now() - setup_start).count());
+
+    const bool report_cases = std::getenv("ARU_CASE_REPORT") != nullptr;
+    // Root-local records require the root to remain fixed until retirement.
+    const bool flush_cases = report_cases || ARU_SHARD_WORDS == 4;
+    u64 total_launches = 0;
+    u64 total_spot_checks = 0;
+    u32 total_hash = 0;
     std::string line;
+    size_t case_index = 0;
     while (std::getline(std::cin, line)) {
-        std::istringstream iss(line);
-        u64 arg1, arg2, arg3, arg4, arg5, arg6;
-        if (!(iss >> arg1 >> arg2 >> arg3 >> arg4 >> arg5 >> arg6)) { continue; }
-        numcases += search1((u128)arg1, (u32)arg2, (u32)arg3, (u128)arg4, (u32)arg5, (u32)arg6, &data, d_flat, d_flatmod9sieve);
+        if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+        std::istringstream input(line);
+        u64 base, k, odd_steps, doubleeven, even_steps;
+        u128 value;
+        std::string value_text, extra;
+        if (!(input >> base >> k >> odd_steps >> value_text >> doubleeven >> even_steps) ||
+            (input >> extra) || k < 2 || k > MAXBITSINITIAL ||
+            odd_steps > k || doubleeven > 2 || even_steps > k ||
+            !parse_state(value_text, value) || value == 0 || value > THREEPOWERS[odd_steps] ||
+            (ARU_SHARD_WORDS == 4 && k + 32 < MAXBITSINITIAL) ||
+            (k < 64 && base >= (u64(1) << k))) {
+            fprintf(stderr, "Invalid input on case line %zu\n", case_index + 1);
+            return EXIT_FAILURE;
+        }
+
+        const auto case_start = Clock::now();
+        if (flush_cases) {
+            data.complete_hash = 0;
+            data.spot_check_count = 0;
+            data.prefix_check_count = 0;
+            data.batch_ordinal = 0;
+        }
+        data.shard_base = base;
+        data.shard_depth = static_cast<u32>(k);
+        data.shard_gpu_prefixes = 0;
+        data.shard_cpu_prefixes = 0;
+        data.shard_retries = 0;
+        u64 launches = search1(base, static_cast<u32>(k), static_cast<u32>(odd_steps),
+                              value, static_cast<u32>(doubleeven), static_cast<u32>(even_steps),
+                              &data, d_flat, d_flatmod9sieve);
+        ++case_index;
+        if (flush_cases) {
+            for (u32 group = 0; group < 16; ++group) {
+                launches += launchkernel(&data, group, d_flat, d_flatmod9sieve, THREEPOWEROFFSET + group);
+            }
+#if ARU_SHARD_WORDS
+            finish_shard_case(&data);
+#endif
+            total_spot_checks += data.spot_check_count;
+            total_hash ^= data.complete_hash;
+            if (report_cases) {
+                if constexpr (MAXBITS == 72) {
+                    fprintf(stderr, "Shard case %zu GPU prefixes=%" PRIu64 " CPU prefixes=%" PRIu64
+                                    " cutoff retries=%u\n",
+                            case_index, data.shard_gpu_prefixes, data.shard_cpu_prefixes, data.shard_retries);
+                }
+                fprintf(stderr, "Case %zu launches=%" PRIu64 " spot_checks=%u prefix_checks=%" PRIu64
+                                " hash=%08X seconds=%.6f\n",
+                        case_index, launches, data.spot_check_count, data.prefix_check_count,
+                        data.complete_hash, std::chrono::duration<double>(Clock::now() - case_start).count());
+            }
+        }
+        total_launches += launches;
     }
 
-    // Finally we do the remaining cases.
-    for (isize a = 0; a < 16; a++) {
-        numcases += launchkernel(&data, a, d_flat, d_flatmod9sieve, THREEPOWEROFFSET + a);
+    if (!flush_cases) {
+        for (u32 group = 0; group < 16; ++group) {
+            total_launches += launchkernel(&data, group, d_flat, d_flatmod9sieve, THREEPOWEROFFSET + group);
+        }
+#if ARU_SHARD_WORDS
+        finish_shard_case(&data);
+#endif
+        total_spot_checks = data.spot_check_count;
+        total_hash = data.complete_hash;
+    }
+    if (case_index) {
+        fprintf(stderr, "Number of kernel launches = %" PRIu64 ". Spot checks = %" PRIu64
+                        ". Complete hash = %X.\n", total_launches, total_spot_checks, total_hash);
     }
 
-    fprintf(stderr, "Number of kernel launches = %ld. ", numcases);
-    fprintf(stderr, "Spot checks = %u. Complete hash = %X.\n", data.spot_check_count, data.complete_hash);
+#if ARU_REUSE_BUFFERS
+    CUDA_CHECK(cudaFree(data.batch_input));
+    CUDA_CHECK(cudaFree(data.batch_hash));
+#endif
+#if ARU_SHARD_WORDS
+    destroy_shard_pipeline(&data);
+#endif
+    CUDA_CHECK(cudaFree(d_flat));
+    CUDA_CHECK(cudaFree(d_flatmod9sieve));
+    return case_index ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
-__global__ void compute_kernel(u32* flat,
-                               u32* flatmod9sieve,
-                               u32* d_pairs,
+#if ARU_STREAM_MASKS
+#include "mask_cursor.cuh"
+#endif
+#if ARU_NARROW96
+#include "narrow_pair.cuh"
+#endif
+#if ARU_LOOKAHEAD_ORDER
+#include "lookahead_order.hpp"
+#endif
+
+__global__
+#if ARU_MIN_BLOCKS
+__launch_bounds__(ARU_THREADS, ARU_MIN_BLOCKS)
+#endif
+void compute_kernel(const u32* ARU_RESTRICT flat,
+                    const u32* ARU_RESTRICT flatmod9sieve,
+                    const u32* ARU_RESTRICT d_pairs,
                                u32 bigindex,
                                u32 threads_launched,
                                u32 magic,
                                u32 tp_0, u32 tp_1, u32 tp_2, u32 tp_3,
-                               u32* hash) {
+                               u32* ARU_RESTRICT hash, u32 sample_first, u32 sample_count) {
 
     u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
 
     if (idx >= threads_launched) return;
 
+#if ARU_COMPACT_PREFIX
+    const uint4 prefix = reinterpret_cast<const uint4*>(d_pairs)[idx];
+    const u32 base0_0 = prefix.x;
+    const u32 base0_1 = prefix.y & COMPACT_BASE_MASK;
+    const u32 base0_2 = 0;
+    const u32 number0_0 = prefix.z;
+    const u32 number0_1 = prefix.w;
+    const u32 number0_2 = PREFIX_DEPTH > 40 ? prefix.y >> COMPACT_HIGH_BIT : 0;
+    const u32 number0_3 = 0;
+    if constexpr (PREFIX_DEPTH <= 40) tp_2 = 0;
+    tp_3 = 0;
+#else
     u32 base0_0 = d_pairs[8 * idx];
     u32 base0_1 = d_pairs[8 * idx + 1];
     u32 base0_2 = d_pairs[8 * idx + 2];
@@ -205,6 +433,7 @@ __global__ void compute_kernel(u32* flat,
     u32 number0_2 = d_pairs[8 * idx + 6];
     u32 number0_3 = d_pairs[8 * idx + 7];
 
+#endif
     u32 rolling_hash = 0;
 
     u32 redmod9 = (base0_0 & 0x3FFFF) + (base0_0 >> 18)
@@ -214,11 +443,20 @@ __global__ void compute_kernel(u32* flat,
               // (base0_3 & 0x3FFFF) + (base0_3 >> 18) as well
     redmod9 = redmod9 % 9;
 
-    u16 avalues[(1 << LASTBITS) * 5 / 9 + 2]; //Worst case scenario we need this many a's.
-    u32 alength = 0;
-
     u32 index = (magic * number0_0) & ((1 << STEPSIZEINITIAL) - 1);
     u32 offset = index % 32;
+#if ARU_STREAM_MASKS
+    SurvivorCursor candidates{
+        flatmod9sieve + LASTBITSTEPS * redmod9,
+        flat + INITIALBITARRAYSIZE * bigindex + index / 32,
+        offset,
+    };
+    const int first = candidates.next();
+    if (first < 0) { return; }
+    u16 aval = static_cast<u16>(first);
+#else
+    u16 avalues[(1 << LASTBITS) * 5 / 9 + 2];
+    u32 alength = 0;
 
     for (u32 a = 0; a < LASTBITSTEPS; a++) {
         // Mod 9 Preimage Sieve:
@@ -238,6 +476,7 @@ __global__ void compute_kernel(u32* flat,
     if (alength == 0) { return; }
     u32 pos = 0;
     u16 aval = avalues[pos];
+#endif
 
     u32 base_0 = base0_0;
     u32 base_1 = base0_1;
@@ -279,6 +518,14 @@ __global__ void compute_kernel(u32* flat,
     u32 num_3 = p3 + carry;
 
     while (true) {
+#if ARU_NARROW96
+        // When the guard fails, start the original wide sequence at this
+        // unchanged checkpoint, before mixing any hash or testing descent.
+        if (fits_narrow_checkpoint<ARU_NARROW_MAX_BITS>(num_0, num_1, num_2, num_3)) {
+            odd_even_pair96(num_0, num_1, num_2);
+            odd_even_pair96(num_0, num_1, num_2);
+        } else {
+#endif
         // First odd iterations:
         u32 a = __ffs(num_0 | (1u << 8)) - 1; //We don't have a ctz, so use ffs - 1 instead.
         u32 m = THREEPOWERSU16[a];
@@ -294,12 +541,16 @@ __global__ void compute_kernel(u32* flat,
         num_3 = (num_3 >> a) * m + carry;
 
         bool overflow = (num_3 >= U32LARGENUMBERCUTOFF);
+#if !ARU_NARROW96 && !ARU_LANE_CUTOFF
         if (__any_sync(0xFFFFFFFF, overflow)) {
+#endif
             if (overflow) {
                 printf("%X%08X%08X\n", base_2, base_1, base_0);
                 num_0 = 2; num_1 = 0; num_2 = 0; num_3 = 0;
             }
+#if !ARU_NARROW96 && !ARU_LANE_CUTOFF
         }
+#endif
 
         // First even iterations:
         num_0 -= 1;
@@ -333,12 +584,16 @@ __global__ void compute_kernel(u32* flat,
         num_3 = (num_3 >> a) * m + carry;
 
         overflow = (num_3 >= U32LARGENUMBERCUTOFF);
+#if !ARU_NARROW96 && !ARU_LANE_CUTOFF
         if (__any_sync(0xFFFFFFFF, overflow)) {
+#endif
             if (overflow) {
                 printf("%X%08X%08X\n", base_2, base_1, base_0);
                 num_0 = 2; num_1 = 0; num_2 = 0; num_3 = 0;
             }
+#if !ARU_NARROW96 && !ARU_LANE_CUTOFF
         }
+#endif
 
         // Second even iteration:
         num_0 -= 1;
@@ -357,6 +612,9 @@ __global__ void compute_kernel(u32* flat,
             }
         }
 
+#if ARU_NARROW96
+        }
+#endif
         rolling_hash ^= num_0;
 
         // Check if num < base (Descent Sieve):
@@ -365,9 +623,15 @@ __global__ void compute_kernel(u32* flat,
         | (num_3 == 0 && num_2 == base_2 && num_1 < base_1)
         | (num_3 == 0 && num_2 == base_2 && num_1 == base_1 && num_0 < base_0);
         if (number_lt_base) {
+#if ARU_STREAM_MASKS
+            const int next = candidates.next();
+            if (next < 0) { goto exit_sequence; }
+            aval = static_cast<u16>(next);
+#else
             pos += 1;
             if (pos == alength) { goto exit_sequence; }
             aval = avalues[pos];
+#endif
 
             // NVCC warns about shift count >= 32, but MAXBITSINITIAL is guaranteed 1..31
             // Some code repetition here. There's probably a way to avoid it.
@@ -408,6 +672,13 @@ __global__ void compute_kernel(u32* flat,
     exit_sequence:
     u32 slot = idx % HASHTABLESIZE;
     atomicXor(&hash[slot], rolling_hash);
+#if ARU_PREFIX_CHECK_EVERY
+    // Unsampled lanes skip this write. Empty sampled prefixes retain zero.
+    const u32 sample_slot = idx - sample_first;
+    if (sample_slot < sample_count) {
+        hash[HASHTABLESIZE + sample_slot] = rolling_hash;
+    }
+#endif
 
 }
 
@@ -500,7 +771,7 @@ void precompute(PrecomputedData* data) {
 u64 search1(u128 base, //n0
             u32 sigfig, //k, with n0 < 2^k
             u32 threepower, //f_k(n_0)
-            u128 number, // T^k(base)
+            PrefixValue number, // T^k(base)
             u32 doubleeven, // For Odd-Even-Even Sieve
             u32 numevens, // For mod 3 calculation needed for Path-Merging Sieve.
             PrecomputedData* data, // Needed later
@@ -518,9 +789,30 @@ u64 search1(u128 base, //n0
     if (sigfig == MAXBITSINITIAL) {
         u32 bigindex = threepower - THREEPOWEROFFSET;
         if (bigindex >= 16) {
+            if constexpr (MAXBITS == 72) ++data->shard_cpu_prefixes;
             data->complete_hash ^= search2(base, threepower, number, data, bigindex);
             return 0;
         }
+        if constexpr (MAXBITS == 72) ++data->shard_gpu_prefixes;
+#if ARU_SHARD_WORDS == 4 || ARU_SHARD_WORDS == 5
+        const u32 packed[] = {
+#if ARU_SHARD_WORDS == 4
+            u32(base >> data->shard_depth),
+#else
+            u32(base), u32(base >> 32),
+#endif
+            u32(number), u32(number >> 32), u32(number >> 64),
+        };
+        auto& batch = data->bigpairvector2[bigindex];
+        batch.insert(batch.end(), packed, packed + ARU_SHARD_WORDS);
+#elif ARU_COMPACT_PREFIX
+        const u32 high_number_bit = u32(u128(number) >> 64) << COMPACT_HIGH_BIT;
+        const u32 record[] = {
+            u32(base), u32(base >> 32) | high_number_bit, u32(number), u32(number >> 32),
+        };
+        auto& batch = data->bigpairvector2[bigindex];
+        batch.insert(batch.end(), record, record + PREFIX_WORDS);
+#else
         data->bigpairvector2[bigindex].push_back((u32)(base));
         data->bigpairvector2[bigindex].push_back((u32)(base >> 32));
         data->bigpairvector2[bigindex].push_back((u32)(base >> 64));
@@ -529,10 +821,9 @@ u64 search1(u128 base, //n0
         data->bigpairvector2[bigindex].push_back((u32)(number >> 32));
         data->bigpairvector2[bigindex].push_back((u32)(number >> 64));
         data->bigpairvector2[bigindex].push_back((u32)(number >> 96));
-        // Pair p = { base, number };
-        // data->bigpairvector[bigindex].push_back(p);
-
-        if (data->bigpairvector2[bigindex].size() == 8 * BATCHSIZE) {
+#endif
+        constexpr u32 record_words = ARU_SHARD_WORDS ? ARU_SHARD_WORDS : PREFIX_WORDS;
+        if (data->bigpairvector2[bigindex].size() == size_t(record_words) * BATCHSIZE) {
             return launchkernel(data, bigindex, d_flat, d_flatmod9sieve, threepower);
         }
         return 0;
@@ -545,8 +836,8 @@ u64 search1(u128 base, //n0
     u32 doubleinplay = 0;
     if (NUMERATOR * (sigfig + 1) >= DENOMINATOR * threepower) { doubleinplay = 1; }
 
-    u128 numberA = number;
-    u128 numberB = number + THREEPOWERS[threepower];
+    PrefixValue numberA = number;
+    PrefixValue numberB = number + static_cast<PrefixValue>(THREEPOWERS[threepower]);
 
     if (number % 2 == 0) {
         u64 resL = search1(base,                       sigfig + 1, threepower + 1,
@@ -565,32 +856,78 @@ u64 search1(u128 base, //n0
     }
 }
 
+#if ARU_SHARD_WORDS
+#include "shard72_batch.hpp"
+#else
+static u32 reference_prefix(PrecomputedData* data, u32 bigindex, u32 threepower, u32 index) {
+    const u32* record = data->bigpairvector2[bigindex].data() + size_t(index) * PREFIX_WORDS;
+#if ARU_COMPACT_PREFIX
+    const u128 base = u64(record[0]) | (u64(record[1] & COMPACT_BASE_MASK) << 32);
+    const u128 number = u128(record[2]) | (u128(record[3]) << 32)
+                      | (u128(record[1] >> COMPACT_HIGH_BIT) << 64);
+#else
+    const u128 base = u128(record[0]) | (u128(record[1]) << 32)
+                    | (u128(record[2]) << 64) | (u128(record[3]) << 96);
+    const u128 number = u128(record[4]) | (u128(record[5]) << 32)
+                      | (u128(record[6]) << 64) | (u128(record[7]) << 96);
+#endif
+    const bool report_cutoffs = data->report_cutoffs;
+    data->report_cutoffs = false;
+    const u32 hash = search2(base, threepower, number, data, bigindex);
+    data->report_cutoffs = report_cutoffs;
+    return hash;
+}
+
+#endif
+
 u64 launchkernel(PrecomputedData* data,
                  u32 bigindex,
                  u32* d_flat,
                  u32* d_flatmod9sieve,
                  u32 threepower) {
+#if ARU_SHARD_WORDS
+    return submit_shard_batch(data, bigindex, d_flat, d_flatmod9sieve, threepower);
+#else
     u32 magic = data->magicnumbers[bigindex];
     u128 threepowervalue = THREEPOWERS[threepower];
 
-    u32* d_input = nullptr;
-    u32 n = data->bigpairvector2[bigindex].size();
-
+    const u32 n = data->bigpairvector2[bigindex].size();
     if (n == 0) { return 0; }
+#if ARU_LOOKAHEAD_ORDER
+    order_by_lookahead(data->bigpairvector2[bigindex], data->ordered_batch, magic);
+#endif
 
-    cudaMalloc(&d_input, n * sizeof(u32));
-
-    // Copy vector contents directly to device
-    cudaMemcpy(d_input, data->bigpairvector2[bigindex].data(), n * sizeof(u32), cudaMemcpyHostToDevice);
-
+    u32* d_input = nullptr;
     u32* d_hash = nullptr;
-    u32 h_hash[HASHTABLESIZE] = {};
-    cudaMalloc(&d_hash, HASHTABLESIZE * sizeof(u32));
-    cudaMemcpy(d_hash, h_hash, HASHTABLESIZE * sizeof(u32), cudaMemcpyHostToDevice);
+#if ARU_REUSE_BUFFERS
+    if (data->batch_input == nullptr) {
+        CUDA_CHECK(cudaMalloc(&data->batch_input, size_t(PREFIX_WORDS) * BATCHSIZE * sizeof(u32)));
+        CUDA_CHECK(cudaMalloc(&data->batch_hash, HASH_WORDS * sizeof(u32)));
+    }
+    d_input = data->batch_input;
+    d_hash = data->batch_hash;
+#else
+    CUDA_CHECK(cudaMalloc(&d_input, n * sizeof(u32)));
+    CUDA_CHECK(cudaMalloc(&d_hash, HASH_WORDS * sizeof(u32)));
+#endif
+    u32 h_hash[HASH_WORDS] = {};
+    CUDA_CHECK(cudaMemcpy(d_input, data->bigpairvector2[bigindex].data(),
+                          n * sizeof(u32), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_hash, h_hash, sizeof(h_hash), cudaMemcpyHostToDevice));
 
-    u32 threads_needed = n / 8;
+    const u32 threads_needed = n / PREFIX_WORDS;
+    u32 sample_first = 0;
+    u32 sample_count = 0;
+#if ARU_PREFIX_CHECK_EVERY
+    if (data->batch_ordinal++ % ARU_PREFIX_CHECK_EVERY == 0) {
+        sample_count = std::min(SAMPLED_PREFIXES, threads_needed);
+        std::uniform_int_distribution<u32> first(0, threads_needed - sample_count);
+        static std::mt19937 prefix_rng(196608u);
+        sample_first = first(prefix_rng);
+    }
+#endif
 
-    u32 threads_per_block = 256;
+    u32 threads_per_block = ARU_THREADS;
     u32 blocks = (threads_needed + threads_per_block - 1) / threads_per_block;
 
     u32 tp_0 = (u32) threepowervalue;
@@ -605,51 +942,50 @@ u64 launchkernel(PrecomputedData* data,
                                                   threads_needed,
                                                   magic,
                                                   tp_0, tp_1, tp_2, tp_3,
-                                                  d_hash);
+                                                  d_hash, sample_first, sample_count);
 
-    // Do some error checking, just in case:
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess)
-        std::cout << "Kernel launch error: " << cudaGetErrorString(err) << "\n";
+    CUDA_CHECK(cudaGetLastError());
 
     u32 hash = 0;
-    cudaMemcpy(h_hash, d_hash, HASHTABLESIZE * sizeof(u32), cudaMemcpyDeviceToHost);
+    CUDA_CHECK(cudaMemcpy(h_hash, d_hash, sizeof(h_hash), cudaMemcpyDeviceToHost));
     for (int i = 0; i < 256; i++) {
         hash ^= h_hash[i];
     }
     data->complete_hash ^= hash;
 
-    if (dis(gen) == 1) {
-        u32 hash2 = 0;
-        for (uint i = 0; i < threads_needed; i++) {
-            u128 base =  (u128)(data->bigpairvector2[bigindex][8 * i])
-                    | ((u128)(data->bigpairvector2[bigindex][8 * i + 1]) << 32)
-                    | ((u128)(data->bigpairvector2[bigindex][8 * i + 2]) << 64);
-            u128 number =  (u128)(data->bigpairvector2[bigindex][8 * i + 4])
-                        | ((u128)(data->bigpairvector2[bigindex][8 * i + 5]) << 32)
-                        | ((u128)(data->bigpairvector2[bigindex][8 * i + 6]) << 64)
-                        | ((u128)(data->bigpairvector2[bigindex][8 * i + 7]) << 96);
-            hash2 ^= search2(base, threepower, number, data, bigindex);
+    for (u32 sample = 0; sample < sample_count; ++sample) {
+        const u32 index = sample_first + sample;
+        const u32 cpu_hash = reference_prefix(data, bigindex, threepower, index);
+        const u32 gpu_hash = h_hash[HASHTABLESIZE + sample];
+        if (cpu_hash != gpu_hash) {
+            fprintf(stderr, "Prefix spot check failed for group %u, prefix %u: CPU=%08X GPU=%08X\n",
+                    bigindex, index, cpu_hash, gpu_hash);
+            std::exit(EXIT_FAILURE);
         }
-        if (hash != hash2) {
-            fprintf(stderr, "Spot check failed\n");
-            exit(EXIT_FAILURE);
+    }
+    data->prefix_check_count += sample_count;
+
+    if ((ARU_FORCE_SPOTCHECK && data->spot_check_count == 0) || dis(gen) == 1) {
+        u32 cpu_hash = 0;
+        for (u32 i = 0; i < threads_needed; ++i) {
+            cpu_hash ^= reference_prefix(data, bigindex, threepower, i);
+        }
+        if (hash != cpu_hash) {
+            fprintf(stderr, "Whole-batch spot check failed: CPU=%08X GPU=%08X\n", cpu_hash, hash);
+            std::exit(EXIT_FAILURE);
         }
         data->spot_check_count += 1;
     }
 
-    cudaDeviceSynchronize();
-
-    // More error checking, just in case:
-    err = cudaGetLastError();
-    if (err != cudaSuccess)
-        std::cout << "Kernel runtime error: " << cudaGetErrorString(err) << "\n";
-
-    cudaFree(d_input);
-    cudaFree(d_hash);
+    CUDA_CHECK(cudaDeviceSynchronize());
+#if !ARU_REUSE_BUFFERS
+    CUDA_CHECK(cudaFree(d_input));
+    CUDA_CHECK(cudaFree(d_hash));
+#endif
 
     data->bigpairvector2[bigindex].clear();
     return 1;
+#endif
 }
 
 // search2 and search3 do the same as compute_kernel in the case where
@@ -692,7 +1028,9 @@ u32 search3(u128 base, u128 number, PrecomputedData* data) {
         number = THREEPOWERSU32[a] * (number >> a);
 
         if (number >= LARGENUMBERCUTOFF) {
-            printf("%lX%016lX\n", (u64)(base >> 64), (u64)base);
+            if (data->report_cutoffs) {
+                printf("%lX%016lX\n", (u64)(base >> 64), (u64)base);
+            }
             number = 2;
         }
 
@@ -703,8 +1041,10 @@ u32 search3(u128 base, u128 number, PrecomputedData* data) {
         a = ctzu32((u32)number | (1u << 8));
         number = THREEPOWERSU32[a] * (number >> a);
 
-        if (number > LARGENUMBERCUTOFF) {
-            printf("%lX%016lX\n", (u64)(base >> 64), (u64)base);
+        if (number >= LARGENUMBERCUTOFF) {
+            if (data->report_cutoffs) {
+                printf("%lX%016lX\n", (u64)(base >> 64), (u64)base);
+            }
             number = 2;
         }
 

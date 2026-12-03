@@ -1,0 +1,111 @@
+{
+  "bits": 72,
+  "shard_depth": 36,
+  "seed": 72,
+  "cases": [
+    {
+      "input": [
+        67017172207,
+        36,
+        26,
+        2478899258874,
+        0,
+        0
+      ],
+      "gpu_prefixes": 22745236,
+      "cpu_fallback_prefixes": 0,
+      "max_odd_count": 52
+    },
+    {
+      "input": [
+        67475535039,
+        36,
+        26,
+        2495853649053,
+        0,
+        0
+      ],
+      "gpu_prefixes": 22745236,
+      "cpu_fallback_prefixes": 0,
+      "max_odd_count": 52
+    },
+    {
+      "input": [
+        14766710119,
+        36,
+        26,
+        546206077791,
+        1,
+        0
+      ],
+      "gpu_prefixes": 14247806,
+      "cpu_fallback_prefixes": 0,
+      "max_odd_count": 52
+    },
+    {
+      "input": [
+        62392872795,
+        36,
+        26,
+        2307850973730,
+        1,
+        0
+      ],
+      "gpu_prefixes": 14247806,
+      "cpu_fallback_prefixes": 0,
+      "max_odd_count": 52
+    },
+    {
+      "input": [
+        67626155175,
+        36,
+        25,
+        833808313224,
+        0,
+        0
+      ],
+      "gpu_prefixes": 12412232,
+      "cpu_fallback_prefixes": 0,
+      "max_odd_count": 51
+    },
+    {
+      "input": [
+        64020629147,
+        36,
+        25,
+        789353359848,
+        1,
+        0
+      ],
+      "gpu_prefixes": 8497432,
+      "cpu_fallback_prefixes": 0,
+      "max_odd_count": 51
+    },
+    {
+      "input": [
+        66888473599,
+        36,
+        24,
+        274904313773,
+        0,
+        1
+      ],
+      "gpu_prefixes": 5146682,
+      "cpu_fallback_prefixes": 0,
+      "max_odd_count": 50
+    },
+    {
+      "input": [
+        68201191419,
+        36,
+        23,
+        93433146836,
+        2,
+        1
+      ],
+      "gpu_prefixes": 1019958,
+      "cpu_fallback_prefixes": 0,
+      "max_odd_count": 49
+    }
+  ]
+}

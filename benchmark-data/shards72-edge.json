@@ -1,0 +1,20 @@
+{
+  "bits": 72,
+  "shard_depth": 61,
+  "seed": 72,
+  "cases": [
+    {
+      "input": [
+        1477743627730943999,
+        61,
+        55,
+        111799115942124138198687156,
+        0,
+        0
+      ],
+      "gpu_prefixes": 1,
+      "cpu_fallback_prefixes": 1,
+      "max_odd_count": 56
+    }
+  ]
+}
