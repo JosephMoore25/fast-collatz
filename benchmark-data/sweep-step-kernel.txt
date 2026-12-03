@@ -1,0 +1,13 @@
+# Step-kernel changes (shard72_gpu.cuh), RTX 5070 Ti, idle GPU, one run each,
+# whole range ("3 2 2 9 1 0"), one process with COLLATZ_THREADS=T, sm_120 build.
+# Only these points were measured. N=45 T=4 is the final source; the others ran
+# on the build just before an unused inline-PTX multiply option was removed.
+# N=52: both cutoff starts replayed exactly with verify_cutoffs.py.
+N=45 T=4 rc=0 Complete hash = 67ADD238 WALL 1.83 cutoffs=0
+N=45 T=1 rc=0 Complete hash = 67ADD238 WALL 2.05 cutoffs=0
+N=49 T=4 rc=0 Complete hash = F1C5814E WALL 13.67 cutoffs=0
+N=49 T=1 rc=0 Complete hash = F1C5814E WALL 15.60 cutoffs=0
+N=52 T=4 rc=0 Complete hash = D3DDFAE9 WALL 86.48 cutoffs=2
+# 72-bit sample (shards72-timing.txt), T=4: wall 10.46 s (12.53 s before),
+# T=1: 11.62 s (12.75 s before). Hash AE68CF5A, 121,290 cutoff starts, the same
+# set as before. nsys, T=4: kernel sum 9.61 s (11.57 s before), GPU busy 9.58 s of 9.60 s.

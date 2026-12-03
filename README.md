@@ -40,31 +40,40 @@ which the threads take from a shared queue. Per-case reports
 ## Benchmarks (RTX 5070 Ti, N=45–52)
 
 Whole range (`3 2 2 9 1 0`), one run each on an idle GPU, default build
-(1M-prefix batches). Times are wall-clock seconds. The original columns are
+(1M-prefix batches). Times are wall-clock seconds. The step-kernel columns are
+the current tree, with the step changes listed under Optimizations; so far they
+have been measured at N=45, 49 and 52 only (— = not run). The host-pipeline
+columns are the same pipeline before those changes. The original columns are
 team main before the GPU kernel and host changes (commit 8da6e56).
 
-| N  | Now, 4 threads | Now, 1 thread | Original, 6 processes | Original, 1 process | Hash     |
-|----|---------------:|--------------:|----------------------:|--------------------:|----------|
-| 45 | 2.1            | 2.1           | 6.0                   | 7.8                 | 67ADD238 |
-| 46 | 3.2            | 3.2           | 7.9                   | 12.1                | 3351AA47 |
-| 47 | 5.2            | 5.3           | 11.7                  | 20.8                | 8B8E4CD6 |
-| 48 | 8.8            | 9.3           | 19.1                  | 37.2                | DA4CEAAF |
-| 49 | 16.1           | 17.0          | 32.9                  | 68.8                | F1C5814E |
-| 50 | 29.7           | 31.2          | 61.1                  | 126                 | 9B4A1985 |
-| 51 | 54.5           | 57.9          | —                     | —                   | 2AB7C94B |
-| 52 | 103.1          | 110.5         | 208                   | 446                 | D3DDFAE9 |
+| N  | Step kernel, 4 threads | Step kernel, 1 thread | Host pipeline, 4 threads | Host pipeline, 1 thread | Original, 6 processes | Original, 1 process | Hash     |
+|----|-----------------------:|----------------------:|-------------------------:|------------------------:|----------------------:|--------------------:|----------|
+| 45 | 1.8                    | 2.0                   | 2.1                      | 2.1                     | 6.0                   | 7.8                 | 67ADD238 |
+| 46 | —                      | —                     | 3.2                      | 3.2                     | 7.9                   | 12.1                | 3351AA47 |
+| 47 | —                      | —                     | 5.2                      | 5.3                     | 11.7                  | 20.8                | 8B8E4CD6 |
+| 48 | —                      | —                     | 8.8                      | 9.3                     | 19.1                  | 37.2                | DA4CEAAF |
+| 49 | **13.7**               | 15.6                  | 16.1                     | 17.0                    | 32.9                  | 68.8                | F1C5814E |
+| 50 | —                      | —                     | 29.7                     | 31.2                    | 61.1                  | 126                 | 9B4A1985 |
+| 51 | —                      | —                     | 54.5                     | 57.9                    | —                     | —                   | 2AB7C94B |
+| 52 | **86.5**               | —                     | 103.1                    | 110.5                   | 208                   | 446                 | D3DDFAE9 |
 
 ![Relative cost per number checked vs N](scaling.svg)
 
-Each extra bit now costs about 1.85× the time (N=48–52). At N=52 one process with
-four threads is 4.3× faster than the original single process and 2.0× faster
-than the original six processes. Every run matched the reference hash. The
-cutoff starts (one at N=51, two at N=52) were replayed exactly with
-`verify_cutoffs.py`. The raw results are in
-[benchmark-data/sweep-45-52.txt](benchmark-data/sweep-45-52.txt); regenerate the
-chart with `python3 benchmark-data/plot_scaling.py benchmark-data/sweep-45-52.txt > scaling.svg`.
-At N=49 the GPU is busy for 15.2 s of the 16.1 s, so the run is GPU-bound
-from four threads on.
+At N=52 the step kernel with four threads takes 86.5 s: 1.19× faster than the
+host pipeline, 5.2× faster than the original single process and 2.4× faster
+than the original six processes. Each extra bit still costs about 1.85× the
+time (N=49–52 for the step kernel, N=48–52 for the host pipeline). Every run
+matched the reference hash. The cutoff starts (one at N=51, two at N=52) were
+replayed exactly with `verify_cutoffs.py`. The raw results are in
+[benchmark-data/sweep-45-52.txt](benchmark-data/sweep-45-52.txt) (host pipeline)
+and [benchmark-data/sweep-step-kernel.txt](benchmark-data/sweep-step-kernel.txt);
+regenerate the chart with
+`python3 benchmark-data/plot_scaling.py benchmark-data/sweep-45-52.txt benchmark-data/sweep-step-kernel.txt > scaling.svg`.
+
+Runs are GPU-bound from four threads on: on the 72-bit sample below, the GPU
+is busy for 9.58 s of the step kernel's 9.60 s, and at N=49 the host pipeline
+kept it busy for 15.2 s of 16.1 s. With one thread the CPU tree search now
+limits the run sooner, as the gap between the two step-kernel columns shows.
 
 ## Optimizations
 
@@ -92,6 +101,26 @@ from four threads on.
   fail the run on a mismatch.
 - The benchmark can give each shard to the next free worker. It compares
   per-shard results in canonical input order.
+- The step kernel works on n rather than n + 1. A run of a odd steps is then
+  3^a (n >> a) + 3^a − 1, and the + 3^a − 1 rides in the multiply-add, so the
+  even steps need no −1, +1 or carry branch. The hash and the descent test still
+  use n + 1, so neither changes; the n + 1 and start − 1 adjustments are made
+  once per prefix.
+- The cutoff is tested inside each step only when n ≥ 2^90 at a checkpoint.
+  Below that, the two steps to the next checkpoint grow n + 1 by at most 657×,
+  so it cannot reach 2^100. A candidate's cutoff is recorded once, when it
+  finishes, instead of through a call inside the step.
+- 3^a is read from shared memory, because constant memory serialises when the
+  lanes of a warp read different entries (`ARU_SHARD_POW3=0` uses constant
+  memory). The descent test is a branch-free four-word borrow.
+- Each refill round of the cooperative kernel runs two checkpoints
+  (`ARU_SHARD_UNROLL`, default 2). Candidates last about six checkpoints, so
+  refilling lanes took about 30% of the instructions; a lane that finishes
+  after the first checkpoint waits through the second. This was the largest
+  single gain; three or four checkpoints per round were no faster.
+- `ARU_SHARD_CTZ=1` counts trailing zeros without a bit reverse. It is slightly
+  slower on the RTX 5070 Ti and has not been measured on SM100.
+  `ARU_SHARD_POWER_LUT` no longer has any effect.
 
 ## Short benchmark
 
@@ -110,6 +139,12 @@ Both builds used four workers and the same launcher on the RTX 5070 Ti.
 On the 1.40-billion-prefix sample the branch took **18.52 s** and team main
 took **28.64 s**. Both reported hash **AE68CF5A** and the same **121,290**
 cutoff starts, all replayed exactly on CPU. The measured data and exact
-sample inputs are in [benchmark-data](benchmark-data). B200 runtime
-remains to be measured. The default 72-bit kernel cross-compiles for
-SM100 with 33 registers per thread and zero spills.
+sample inputs are in [benchmark-data](benchmark-data).
+
+With one process and four threads (`COLLATZ_THREADS=4`), the step kernel runs
+the same sample in **10.5 s**, against 12.5 s for the host pipeline before the
+step changes. Kernel time (nsys) falls from 11.57 s to 9.61 s, 17% less. With
+one thread it takes 11.6 s, against 12.75 s. The hash and the 121,290 cutoff
+starts are unchanged. The shard chart above predates the step changes. B200 runtime
+remains to be measured. The default 72-bit kernel cross-compiles for SM100
+with 38 registers per thread and zero spills.
