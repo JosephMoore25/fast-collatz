@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Run a fast-collatz verification over many GPUs and nodes, with checkpoints.
+"""Run an open-ended fast-collatz verification over many GPUs and nodes, with checkpoints.
+
+The run verifies upward from a start S (run.start) with no end, in windows of 2^N
+numbers (N = run.bits): [S, S + 2^N), then [S + 2^N, S + 2 2^N), and so on. A window is
+verified when its last unit is in; then RUN_DIR/verified.txt gets a line saying "every
+n < X verified", where X is the end of the longest run of complete windows from S. X
+only moves up. Stop at any time (Ctrl-C, Slurm, a crash, kill -9) and rerun the same
+command to continue: at most the units a GPU holds (1 running + prefetch queued) are lost.
 
 One coordinator hands out work units; one worker per GPU runs the binary in stream mode
-(COLLATZ_STREAM=1, see stream_mode.hpp) and pulls units as it needs them, so every GPU
-works on its own and faster GPUs simply take more units. Workers can join or leave at
-any time; the coordinator's journal is the checkpoint. Standard library only (3.8+).
+(COLLATZ_STREAM=1, see stream_mode.hpp) with COLLATZ_START set to its window's start and
+pulls units as it needs them, so every GPU works on its own and faster GPUs simply take
+more units. Workers can join or leave at any time; the coordinator's per-window journals
+are the checkpoint. Standard library only (3.8+).
 
 Everything that changes between systems and runs lives in one config file per system
 (configs/b200.ini, configs/local.ini): the run directory, N, unit size, build flags,
@@ -15,12 +23,12 @@ GPUs and host cores. --set SECTION.KEY=VALUE overrides a key for one command.
   hero_run.py run      --config C        # on every node: plan, build, serve or join, work
   hero_run.py status   --config C        # from anywhere
   hero_run.py ctl      --config C drain|resume|shutdown|status
-  hero_run.py finalize --config C [--hex cutoffs.hex]
+  hero_run.py finalize --config C --window W [--hex cutoffs.hex]   # one window's cutoff starts
 
 The steps of `run` are also commands of their own, for other setups:
 
   hero_run.py build    [RUN_DIR]                              # prints the binary's path
-  hero_run.py plan     RUN_DIR --bits 72 [--unit-minutes 1 | --units U] [--cases FILE]
+  hero_run.py plan     RUN_DIR --bits 70 --start 2^73 [--unit-minutes 1 | --units U]
   hero_run.py serve    RUN_DIR [--port 0]                     # once, anywhere reachable
   hero_run.py work     RUN_DIR [--binary ./c72] [--gpus all]  # once per node
 
@@ -29,10 +37,11 @@ workers find the coordinator through RUN_DIR/coordinator.json, that they can rea
 Otherwise give workers --server HOST:PORT --token TOKEN.
 
 Progress is measured in prefixes: the depth-(N-10) nodes of the tree that each go to the
-GPU (or, rarely, the CPU) with their 1024 suffixes. The plan counts them exactly per unit,
-and the binary reports how many it ran, which the coordinator checks. The speed shown as
-2^x/s is the rate at which the domain (2^N numbers) is being covered: prefix rate /
-total prefixes * 2^N.
+GPU (or, rarely, the CPU) with their 1024 suffixes. The plan splits one window into units
+and every window uses the same units: unit u of window w travels as id w U + u. The plan
+counts each unit's prefixes exactly, and the binary reports how many it ran, which the
+coordinator checks. The speed shown as 2^x/s is the rate at which numbers are being
+covered: prefix rate / prefixes per window * 2^N.
 """
 
 import argparse
@@ -90,6 +99,72 @@ def fmt_duration(seconds):
 def pow2(x):
     """x > 0 as 2^e with two decimals."""
     return "2^%.2f" % math.log2(x) if x > 0 else "0"
+
+
+# The window start S, as COLLATZ_START reads it (collatz_cudav7.cu, read_start()).
+START_MAX_BITS = 86      # S + 2^N <= 2^86: the cutoff guard's proof covers step-3 values up to 2^(86+36)
+START_HIGH_LIMIT = (1 << 28) - 1024   # S >> (N - 10) is kept in 32 bits, and 9 (suffix + it) must fit
+
+
+def parse_start(text):
+    """Decimal, 0x hex, 2^k or a*2^k, joined by + (e.g. 2^73, 5*2^70+2^73)."""
+    text = str(text or "0").replace(" ", "").replace("_", "")
+    total = 0
+    for term in text.split("+"):
+        m = re.fullmatch(r"(?:(0[xX][0-9a-fA-F]+|[0-9]+)\*?)?(?:2\^([0-9]+))?", term)
+        if not term or not m or (m.group(1) is None and m.group(2) is None):
+            raise ValueError("bad start %r: give decimal, 0x hex, 2^k or a*2^k, joined by +" % text)
+        a = int(m.group(1), 0) if m.group(1) else 1
+        total += a << int(m.group(2)) if m.group(2) else a
+    return total
+
+
+def check_start(start, bits):
+    """None if a binary for 2^bits can verify [start, start + 2^bits), else why not."""
+    if start % (1 << (bits - 10)):
+        return "the start must be a multiple of 2^%d (= 2^(N - 10))" % (bits - 10)
+    if start + (1 << bits) >= 1 << START_MAX_BITS or start >> (bits - 10) >= START_HIGH_LIMIT:
+        return "the window must end below 2^%d and 2^(N + 18)" % START_MAX_BITS
+    return None
+
+
+def split_rules(rules):
+    """A binary's rules -> (rules without the start, its start): stream_rules() appends -S<hex> when S != 0."""
+    rules, _, start = (rules or "").partition("-S")
+    return rules, int(start, 16) if start else 0
+
+
+def hex_log2(x):
+    return "0x%X (2^%.4f)" % (x, math.log2(x)) if x > 0 else "0"
+
+
+def window_dir(run_dir, w):
+    return os.path.join(run_dir, "win%06d" % w)
+
+
+VERIFIED_LINE = re.compile(r"\bwindow (\d+) (OK|FAILED)\b.*\bverified$")
+
+
+def read_verified(run_dir):
+    """{window: True (verified) or False (finished with conflicting results)} from verified.txt.
+    A torn last line does not match, so that window is simply finished again."""
+    closed = {}
+    path = os.path.join(run_dir, "verified.txt")
+    if os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                m = VERIFIED_LINE.search(line.strip())
+                if m:
+                    closed[int(m.group(1))] = m.group(2) == "OK"
+    return closed
+
+
+def verified_bound(plan, closed):
+    """(k, X): windows 0..k-1 are verified, so every n < X = S + k 2^N is."""
+    k = 0
+    while closed.get(k):
+        k += 1
+    return k, int(plan.get("start", "0")) + (k << plan["bits"])
 
 
 def load_plan(run_dir):
@@ -190,6 +265,13 @@ class Tree:
 def cmd_plan(args):
     if not args.run_dir or not args.bits:
         sys.exit("plan needs RUN_DIR and --bits (or run.dir and run.bits in the config)")
+    try:
+        start = parse_start(args.start)
+    except ValueError as e:
+        sys.exit("run.start: %s" % e)
+    why = check_start(start, args.bits)
+    if why:
+        sys.exit("run.start = %s: %s" % (hex_log2(start), why))
     sys.setrecursionlimit(10000)
     tree = Tree(args.bits)
     if args.cases:
@@ -265,7 +347,7 @@ def cmd_plan(args):
     write_atomic(units_path, text)
     sizes = sorted(p for _, p, _ in units)
     plan = {
-        "protocol": PROTOCOL, "bits": args.bits, "source": source, "roots": len(roots),
+        "protocol": PROTOCOL, "bits": args.bits, "start": str(start), "source": source, "roots": len(roots),
         "units": len(units), "total_prefixes": total_gpu + total_cpu,
         "gpu_prefixes": total_gpu, "cpu_prefixes": total_cpu,
         "target_work": target, "cpu_weight": args.cpu_weight,
@@ -277,12 +359,12 @@ def cmd_plan(args):
     if args.cfg.path or args.cfg.sets:
         args.cfg.save(os.path.join(args.run_dir, "hero.ini"), args.run_dir)
     rate = args.rate
-    print("Plan for 2^%d (%s): %d units, %.4g prefixes (%d on the CPU)."
-          % (args.bits, source, len(units), plan["total_prefixes"], total_cpu))
+    print("Plan for windows of 2^%d from %s (%s): %d units per window, %.4g prefixes (%d on the CPU)."
+          % (args.bits, hex_log2(start), source, len(units), plan["total_prefixes"], total_cpu))
     print("Unit prefixes: min %.3g, median %.3g, max %.3g; case depths %d-%d; %d cases in all."
           % (sizes[0], sizes[len(sizes) // 2], sizes[-1], min(n[1] for u in units for n in u[0]),
              max(n[1] for u in units for n in u[0]), len(pieces)))
-    print("At %.3g prefixes/s per GPU: median unit %s, largest %s, whole run %s on one GPU."
+    print("At %.3g prefixes/s per GPU: median unit %s, largest %s, one window %s on one GPU."
           % (rate, fmt_duration(sizes[len(sizes) // 2] / rate), fmt_duration(sizes[-1] / rate),
              fmt_duration(plan["total_prefixes"] / rate)))
 
@@ -300,6 +382,24 @@ class Worker:
         self.session = 0          # bumped when the same worker id reconnects
 
 
+class Window:
+    """A window in progress, [start, start + 2^N): its journal and cutoffs file in RUN_DIR/winNNNNNN."""
+
+    def __init__(self, run_dir, w, start, prefixes):
+        self.w, self.start = w, start
+        self.dir = window_dir(run_dir, w)
+        os.makedirs(self.dir, exist_ok=True)
+        self.done, conflicts, self.duplicates = read_journal(self.dir)
+        self.conflicts = len(conflicts)
+        self.done_prefixes = sum(prefixes[u] for u in self.done)
+        self.journal = open(os.path.join(self.dir, "journal.jsonl"), "a")
+        self.blob = open(os.path.join(self.dir, "cutoffs.bin"), "ab")
+
+    def close(self):
+        self.journal.close()
+        self.blob.close()
+
+
 class Coordinator:
     def __init__(self, args):
         self.args = args
@@ -308,29 +408,74 @@ class Coordinator:
         with open(os.path.join(self.run_dir, "units.txt"), "rb") as f:
             if hashlib.sha256(f.read()).hexdigest() != self.plan["units_sha256"]:
                 sys.exit("units.txt does not match plan.json")
-        self.total = self.plan["total_prefixes"]
-        self.domain_log2 = self.plan["domain_log2"]
-        self.done, conflicts, self.duplicates = read_journal(self.run_dir)
-        self.conflicts = len(conflicts)
-        self.done_prefixes = sum(self.prefixes[u] for u in self.done)
-        self.done_cutoffs = sum(e["c"] for e in self.done.values())
-        self.pending = [u for u in range(len(self.cases)) if u not in self.done]
-        heapq.heapify(self.pending)   # lowest id = largest unit first
-        self.queued = set(self.pending)
-        self.leases = collections.defaultdict(dict)  # unit -> {worker id: time}
+        self.U = len(self.cases)
+        self.bits = self.plan["bits"]
+        self.S = int(self.plan.get("start", "0"))
+        self.total = self.plan["total_prefixes"]   # per window
+        self.events = open(os.path.join(self.run_dir, "events.log"), "a")
+        self.verified = open(os.path.join(self.run_dir, "verified.txt"), "a")
+        self.closed = read_verified(self.run_dir)  # finished windows: True verified, False conflicts
+        self.windows = {}                          # windows in progress
+        self.pending, self.queued = [], set()      # heap of unit ids g = w U + u: lowest window first
+        self.leases = collections.defaultdict(dict)  # g -> {worker id: time}
         self.workers = {}
         self.draining = False
+        self.duplicates = 0
+        self.conflicts = 0
+        self.at_limit = False
         self.rules_path = os.path.join(self.run_dir, "rules.txt")
         self.rules = open(self.rules_path).read().strip() if os.path.exists(self.rules_path) else None
         self.counter = 0          # every prefix any worker reported, for the speed
         self.samples = collections.deque()
-        self.started = time.time()
-        self.session_done = 0
         self.token = None
-        self.journal = open(os.path.join(self.run_dir, "journal.jsonl"), "a")
-        self.blob = open(os.path.join(self.run_dir, "cutoffs.bin"), "ab")
-        self.events = open(os.path.join(self.run_dir, "events.log"), "a")
         self.stop = None
+        # A restart reads only the windows not yet finished.
+        known = sorted(int(n[3:]) for n in os.listdir(self.run_dir) if re.fullmatch(r"win\d+", n))
+        self.next_window = max(known + list(self.closed) + [-1]) + 1
+        for w in known:
+            if w not in self.closed:
+                self.open_window(w)
+        for W in list(self.windows.values()):
+            if len(W.done) == self.U:
+                self.finish_window(W)  # stopped between its last unit and its verified.txt line
+
+    # -- windows --------------------------------------------------------------------------
+    def window_start(self, w):
+        return self.S + (w << self.bits)
+
+    def open_window(self, w):
+        W = self.windows[w] = Window(self.run_dir, w, self.window_start(w), self.prefixes)
+        self.duplicates += W.duplicates
+        self.conflicts += W.conflicts
+        for u in range(self.U):
+            if u not in W.done:
+                heapq.heappush(self.pending, w * self.U + u)
+                self.queued.add(w * self.U + u)
+        self.next_window = max(self.next_window, w + 1)
+        return W
+
+    def finish_window(self, W):
+        """The window's last unit is in: one line in verified.txt, and the window is closed."""
+        h = p = c = 0
+        for e in W.done.values():
+            h ^= int(e["h"], 16)
+            p += e["p"]
+            c += e["c"]
+        ok = W.conflicts == 0 and p == self.total
+        self.closed[W.w] = ok
+        k, X = verified_bound(self.plan, self.closed)
+        end = W.start + (1 << self.bits)
+        line = ("%s  window %d %s  [0x%X, 0x%X)  hash %X  cutoffs %d  units %d%s  every n < 0x%X (2^%.4f) verified\n"
+                % (time.strftime("%Y-%m-%d %H:%M:%S"), W.w, "OK" if ok else "FAILED", W.start, end, h, c, self.U,
+                   "" if ok else "  CONFLICTS %d (see %s)" % (W.conflicts, W.dir), X, math.log2(X) if X else 0))
+        self.verified.write(line)
+        self.verified.flush()
+        os.fsync(self.verified.fileno())
+        W.close()
+        del self.windows[W.w]
+        self.event("WINDOW %d %s: [0x%X, 0x%X) hash %X, %d cutoff starts. Every n < %s verified."
+                   % (W.w, "verified" if ok else "FAILED (conflicting results; not counted)", W.start, end, h, c,
+                      hex_log2(X)))
 
     # -- bookkeeping --------------------------------------------------------------------
     def event(self, text):
@@ -339,113 +484,126 @@ class Coordinator:
         self.events.write(line + "\n")
         self.events.flush()
 
-    def requeue(self, unit):
-        if unit not in self.done and unit not in self.queued and not self.leases.get(unit):
-            heapq.heappush(self.pending, unit)
-            self.queued.add(unit)
+    def is_done(self, g):
+        W = self.windows.get(g // self.U)
+        return W is None or g % self.U in W.done
+
+    def requeue(self, g):
+        if not self.is_done(g) and g not in self.queued and not self.leases.get(g):
+            heapq.heappush(self.pending, g)
+            self.queued.add(g)
+
+    def drop_lease(self, worker, g):
+        worker.inflight.pop(g, None)
+        self.leases.get(g, {}).pop(worker.id, None)
+        if not self.leases.get(g):
+            self.leases.pop(g, None)
 
     def release(self, worker):
-        for unit in list(worker.inflight):
-            self.leases[unit].pop(worker.id, None)
-            if not self.leases[unit]:
-                del self.leases[unit]
-            self.requeue(unit)
+        for g in list(worker.inflight):
+            self.drop_lease(worker, g)
+            self.requeue(g)
         worker.inflight.clear()
 
-    def lease(self, worker, unit):
-        worker.inflight[unit] = time.time()
-        self.leases[unit][worker.id] = time.time()
+    def lease(self, worker, g):
+        worker.inflight[g] = time.time()
+        self.leases[g][worker.id] = time.time()
 
     def active_workers(self):
         return [w for w in self.workers.values() if w.session > 0]
 
     def take(self, worker, n):
+        """Up to n units, all of one window: the lowest window with units left to hand out.
+        A new window opens only when no window has any left."""
         if self.draining:
             return {"units": [], "drain": True}
-        active = max(1, len(self.active_workers()))
-        if len(self.pending) < active * n:
-            n = max(1, -(-len(self.pending) // active))  # endgame: share what is left
-        out = []
+        if not self.pending:
+            why = check_start(self.window_start(self.next_window), self.bits)
+            if why:
+                if not self.at_limit:
+                    self.at_limit = True
+                    self.event("no window %d: %s" % (self.next_window, why))
+                return {"units": [], "finished": True} if not self.leases else {"units": [], "retry": 30}
+            W = self.open_window(self.next_window)
+            self.event("window %d opened: [0x%X, 0x%X)" % (W.w, W.start, W.start + (1 << self.bits)))
+        out, w_out = [], None
         while self.pending and len(out) < n:
-            unit = heapq.heappop(self.pending)
-            self.queued.discard(unit)
-            if unit in self.done or self.leases.get(unit):
+            g = self.pending[0]
+            if self.is_done(g) or self.leases.get(g) or g not in self.queued:
+                heapq.heappop(self.pending)   # stale entry
+                self.queued.discard(g)
                 continue
-            self.lease(worker, unit)
-            out.append([unit, self.cases[unit]])
-        if not out and len(self.done) == len(self.cases):
-            return {"units": [], "finished": True}
-        if not out and not worker.inflight and self.args.backups:
-            # Endgame: run a copy of the oldest unit another GPU is still holding. The first
-            # result wins and the second is checked against it.
-            now = time.time()
-            best = None
-            for unit, holders in self.leases.items():
-                if unit in self.done or worker.id in holders or len(holders) >= 2:
-                    continue
-                since = min(holders.values())
-                if now - since >= self.args.backup_after and (best is None or since < best[1]):
-                    best = (unit, since)
-            if best:
-                self.lease(worker, best[0])
-                self.event("backup copy of unit %d for %s" % (best[0], worker.id))
-                out.append([best[0], self.cases[best[0]]])
-        return {"units": out} if out else {"units": [], "retry": 2}
+            if w_out is not None and g // self.U != w_out:
+                break
+            heapq.heappop(self.pending)
+            self.queued.discard(g)
+            self.lease(worker, g)
+            out.append([g, self.cases[g % self.U]])
+            w_out = g // self.U
+        if not out:
+            return {"units": [], "retry": 2}
+        return {"units": out, "start": str(self.window_start(w_out))}
+
+    def reject(self, worker, g, why):
+        self.event("REJECTED unit %d from %s: %s" % (g, worker.id, why))
+        self.drop_lease(worker, g)
+        self.requeue(g)
+        return {"ok": False, "error": why}
 
     def record(self, worker, msg, payload):
-        unit = msg["unit"]
-        if not 0 <= unit < len(self.cases):
-            return {"ok": False, "error": "unknown unit %d" % unit}
-        if msg["prefixes"] != self.prefixes[unit]:
-            self.event("REJECTED unit %d from %s: %d prefixes, the plan has %d (wrong binary or N?)"
-                       % (unit, worker.id, msg["prefixes"], self.prefixes[unit]))
-            worker.inflight.pop(unit, None)
-            self.leases.get(unit, {}).pop(worker.id, None)
-            if not self.leases.get(unit):
-                self.leases.pop(unit, None)
-            self.requeue(unit)
-            return {"ok": False, "error": "prefix count differs from the plan"}
+        g = msg["unit"]
+        w, u = divmod(g, self.U)
+        W = self.windows.get(w)
+        if W is None:
+            if w in self.closed:   # a late copy of a unit of a finished window: dropped
+                self.drop_lease(worker, g)
+                return {"ok": True}
+            return {"ok": False, "error": "unknown unit %d" % g}
+        if msg["prefixes"] != self.prefixes[u]:
+            return self.reject(worker, g, "%d prefixes, the plan has %d (wrong binary or N?)"
+                               % (msg["prefixes"], self.prefixes[u]))
+        if int(msg.get("start", -1)) != W.start:
+            return self.reject(worker, g, "its binary verified from %s, window %d starts at 0x%X"
+                               % (msg.get("start"), w, W.start))
         digest = hashlib.sha256(payload).hexdigest()[:16]
-        for holder in list(self.leases.get(unit, {})):
-            w = self.workers.get(holder)
-            if w is not None:
-                w.inflight.pop(unit, None)
-        self.leases.pop(unit, None)
-        worker.inflight.pop(unit, None)
-        prior = self.done.get(unit)
+        for holder in list(self.leases.get(g, {})):
+            other = self.workers.get(holder)
+            if other is not None:
+                other.inflight.pop(g, None)
+        self.leases.pop(g, None)
+        worker.inflight.pop(g, None)
+        prior = W.done.get(u)
         if prior is not None:
-            same = (prior["h"] == msg["hash"] and prior["c"] == msg["cutoffs"] and prior.get("d") == digest)
-            if same:
+            if prior["h"] == msg["hash"] and prior["c"] == msg["cutoffs"] and prior.get("d") == digest:
                 self.duplicates += 1
             else:
                 self.conflicts += 1
-                entry = {"conflict": unit, "first": prior, "second": {"h": msg["hash"], "c": msg["cutoffs"],
+                W.conflicts += 1
+                entry = {"conflict": u, "first": prior, "second": {"h": msg["hash"], "c": msg["cutoffs"],
                          "d": digest, "w": worker.id}, "t": time.time()}
-                self.journal.write(json.dumps(entry) + "\n")
-                self.journal.flush()
-                os.fsync(self.journal.fileno())
-                self.event("CONFLICT on unit %d: %s/%d from %s, %s/%d from %s"
-                           % (unit, prior["h"], prior["c"], prior["w"], msg["hash"], msg["cutoffs"], worker.id))
+                W.journal.write(json.dumps(entry) + "\n")
+                W.journal.flush()
+                os.fsync(W.journal.fileno())
+                self.event("CONFLICT on unit %d of window %d: %s/%d from %s, %s/%d from %s"
+                           % (u, w, prior["h"], prior["c"], prior["w"], msg["hash"], msg["cutoffs"], worker.id))
             return {"ok": True}
         # Cutoffs first, then the journal line that points at them: a crash in between
         # leaves only unreferenced bytes, and the unit runs again.
-        offset = self.blob.tell()
+        offset = W.blob.tell()
         if payload:
-            self.blob.write(payload)
-            self.blob.flush()
-            os.fsync(self.blob.fileno())
-        entry = {"u": unit, "h": msg["hash"], "p": msg["prefixes"], "c": msg["cutoffs"], "o": offset,
+            W.blob.write(payload)
+            W.blob.flush()
+            os.fsync(W.blob.fileno())
+        entry = {"u": u, "h": msg["hash"], "p": msg["prefixes"], "c": msg["cutoffs"], "o": offset,
                  "n": len(payload), "d": digest, "s": msg.get("seconds"), "w": worker.id, "t": round(time.time(), 1)}
-        self.journal.write(json.dumps(entry, separators=(",", ":")) + "\n")
-        self.journal.flush()
-        os.fsync(self.journal.fileno())
-        self.done[unit] = entry
-        self.done_prefixes += msg["prefixes"]
-        self.done_cutoffs += msg["cutoffs"]
-        self.session_done += 1
+        W.journal.write(json.dumps(entry, separators=(",", ":")) + "\n")
+        W.journal.flush()
+        os.fsync(W.journal.fileno())
+        W.done[u] = entry
+        W.done_prefixes += msg["prefixes"]
         worker.done += 1
-        if len(self.done) == len(self.cases):
-            self.event("ALL %d UNITS DONE. Run `hero_run.py finalize %s` for the hash." % (len(self.cases), self.run_dir))
+        if len(W.done) == self.U:
+            self.finish_window(W)
         return {"ok": True}
 
     def progress(self, worker, msg):
@@ -465,20 +623,23 @@ class Coordinator:
         rate = 0.0
         if len(self.samples) >= 2 and now - self.samples[0][0] > 0:
             rate = (self.counter - self.samples[0][1]) / (now - self.samples[0][0])
-        frac = self.done_prefixes / self.total if self.total else 1.0
-        remaining = self.total - self.done_prefixes
-        numbers_rate = rate / self.total * 2 ** self.domain_log2 if self.total else 0
-        inflight = sum(len(w.inflight) for w in self.active_workers())
+        numbers_rate = rate / self.total * 2 ** self.bits if self.total else 0
+        k, X = verified_bound(self.plan, self.closed)
+        low = self.windows.get(min(self.windows)) if self.windows else None   # the next window to complete
+        live = [g for g in self.pending if g in self.queued]
+        nxt = min(live) // self.U if live else self.next_window
         return {
             "time": now, "rate_prefixes": rate, "rate_log2": math.log2(numbers_rate) if numbers_rate > 0 else None,
-            "done_fraction": frac, "done_log2": self.domain_log2 + math.log2(frac) if frac > 0 else None,
-            "domain_log2": self.domain_log2, "bits": self.plan["bits"],
-            "units_done": len(self.done), "units": len(self.cases), "inflight": inflight,
-            "gpus": len(self.active_workers()), "eta_seconds": remaining / rate if rate > 0 else None,
+            "bits": self.bits, "start": str(self.S), "verified": str(X), "windows_verified": k,
+            "windows_failed": sum(1 for ok in self.closed.values() if not ok),
+            "window": low.w if low else None, "window_units_done": len(low.done) if low else 0,
+            "window_fraction": low.done_prefixes / self.total if low else 0.0,
+            "units": self.U, "inflight": sum(len(w.inflight) for w in self.active_workers()),
+            "gpus": len(self.active_workers()),
+            "eta_seconds": (self.total - low.done_prefixes) / rate if low and rate > 0 else None,
+            "next_start": str(self.window_start(nxt)),
             "duplicates": self.duplicates, "conflicts": self.conflicts, "draining": self.draining,
-            "cutoffs": self.done_cutoffs,
-            "cutoffs_projected": self.done_cutoffs / frac if frac > 0 else None,
-            "window": min(self.args.window, now - self.samples[0][0]) if self.samples else 0,
+            "total_prefixes": self.total, "domain_log2": self.bits,
         }
 
     # -- network ------------------------------------------------------------------------
@@ -497,18 +658,20 @@ class Coordinator:
             if hello["op"] == "ctl":
                 await self.send(writer, self.control(hello["cmd"]))
                 return
-            if hello.get("bits") != self.plan["bits"]:
+            if hello.get("bits") != self.bits:
                 await self.send(writer, {"ok": False, "error": "binary is for 2^%s, the plan for 2^%d"
-                                         % (hello.get("bits"), self.plan["bits"])})
+                                         % (hello.get("bits"), self.bits)})
                 return
+            # The rules without the window start: each result carries its binary's start.
+            rules = split_rules(hello["rules"])[0]
             if self.rules is None:
-                self.rules = hello["rules"]
+                self.rules = rules
                 write_atomic(self.rules_path, self.rules + "\n")
                 self.event("rules fixed for this run: %s" % self.rules)
-            if hello["rules"] != self.rules:
+            if rules != self.rules:
                 await self.send(writer, {"ok": False, "error": "binary rules %s differ from the run's %s"
-                                         % (hello["rules"], self.rules)})
-                self.event("refused %s: rules %s" % (hello["worker"], hello["rules"]))
+                                         % (rules, self.rules)})
+                self.event("refused %s: rules %s" % (hello["worker"], rules))
                 return
             wid = hello["worker"]
             worker = self.workers.get(wid)
@@ -519,16 +682,16 @@ class Coordinator:
             worker.session += 1
             session = worker.session
             worker.progress_key = None
-            for unit in hello.get("inflight", []):
-                if 0 <= unit < len(self.cases) and unit not in self.done:
-                    self.lease(worker, unit)
-                    self.queued.discard(unit)
-            self.pending = [u for u in self.pending if u in self.queued]
+            for g in hello.get("inflight", []):
+                if g // self.U in self.windows and not self.is_done(g):
+                    self.lease(worker, g)
+                    self.queued.discard(g)
+            self.pending = [g for g in self.pending if g in self.queued]
             heapq.heapify(self.pending)
             self.event("worker %s joined (%d units carried over, %d GPUs now)"
                        % (wid, len(worker.inflight), len(self.active_workers())))
-            await self.send(writer, {"ok": True, "bits": self.plan["bits"], "total_prefixes": self.total,
-                                     "domain_log2": self.domain_log2})
+            await self.send(writer, {"ok": True, "bits": self.bits, "total_prefixes": self.total,
+                                     "domain_log2": self.bits})
             while True:
                 line = await asyncio.wait_for(reader.readline(), self.args.lease_timeout)
                 if not line:
@@ -546,13 +709,10 @@ class Coordinator:
                     self.progress(worker, msg)
                 elif op == "error":
                     self.event("ERROR from %s: %s" % (worker.id, msg.get("message", "")))
-                    for unit in msg.get("units", []):
-                        if unit in worker.inflight:
-                            worker.inflight.pop(unit)
-                            self.leases.get(unit, {}).pop(worker.id, None)
-                            if not self.leases.get(unit):
-                                self.leases.pop(unit, None)
-                            self.requeue(unit)
+                    for g in msg.get("units", []):
+                        if g in worker.inflight:
+                            self.drop_lease(worker, g)
+                            self.requeue(g)
                     await self.send(writer, {"ok": True})
                 elif op == "bye":
                     break
@@ -570,8 +730,6 @@ class Coordinator:
                 writer.close()
             except Exception:
                 pass
-            if len(self.done) == len(self.cases) and not self.active_workers() and self.stop is not None:
-                self.stop.set()   # finished, and every worker has gone
 
     def control(self, cmd):
         if cmd == "drain":
@@ -615,12 +773,13 @@ class Coordinator:
         write_atomic(info_path, json.dumps({"host": host, "port": port, "token": self.token,
                                             "pid": os.getpid(), "started": time.time()}) + "\n")
         os.chmod(info_path, 0o600)
-        self.event("coordinator on %s:%d: %d/%d units done (%s of 2^%d), %d to run, rules %s"
-                   % (host, port, len(self.done), len(self.cases),
-                      "%.4f%%" % (100.0 * self.done_prefixes / self.total), self.plan["bits"],
-                      len(self.pending), self.rules or "not fixed yet"))
+        k, X = verified_bound(self.plan, self.closed)
+        self.event("coordinator on %s:%d: windows of 2^%d from %s; every n < %s verified (%d windows); "
+                   "%d windows in progress; rules %s"
+                   % (host, port, self.bits, hex_log2(self.S), hex_log2(X), k, len(self.windows),
+                      self.rules or "not fixed yet"))
         if self.conflicts:
-            self.event("WARNING: the journal records %d conflicting duplicate results" % self.conflicts)
+            self.event("WARNING: the open windows' journals record %d conflicting duplicate results" % self.conflicts)
         reporter = asyncio.ensure_future(self.report_loop())
         await self.stop.wait()
         reporter.cancel()
@@ -628,20 +787,22 @@ class Coordinator:
         s = self.status()
         write_atomic(os.path.join(self.run_dir, "status.json"), json.dumps(s) + "\n")
         print(status_line(s), flush=True)
-        self.event("coordinator stopped; the journal holds %d/%d units" % (len(self.done), len(self.cases)))
+        self.event("coordinator stopped; every n < %s verified" % hex_log2(verified_bound(self.plan, self.closed)[1]))
 
 
 def status_line(s, clock=True):
     rate = "2^%.2f/s" % s["rate_log2"] if s.get("rate_log2") is not None else "--/s"
-    done = "2^%.2f" % s["done_log2"] if s.get("done_log2") is not None else "0"
     extra = ""
+    if s.get("windows_failed"):
+        extra += "  FAILED WINDOWS %d" % s["windows_failed"]
     if s.get("conflicts"):
         extra += "  CONFLICTS %d" % s["conflicts"]
     if s.get("draining"):
         extra += "  draining"
-    line = ("%s  done %s/2^%.2f (%.4f%%)  units %d/%d (%d running)  %d GPUs  ETA %s%s"
-            % (rate, done, s["domain_log2"], 100 * s["done_fraction"], s["units_done"], s["units"],
-               s["inflight"], s["gpus"], fmt_duration(s["eta_seconds"]), extra))
+    win = ("window %d: %.2f%% (units %d/%d)" % (s["window"], 100 * s["window_fraction"], s["window_units_done"], s["units"])
+           if s.get("window") is not None else "no window open")
+    line = ("%s  every n < %s verified  %s  %d running  %d GPUs  window ETA %s%s"
+            % (rate, hex_log2(int(s["verified"])), win, s["inflight"], s["gpus"], fmt_duration(s["eta_seconds"]), extra))
     return "%s  %s" % (time.strftime("%H:%M:%S", time.localtime(s["time"])), line) if clock else line
 
 
@@ -715,21 +876,20 @@ def cmd_ctl(args):
 def cmd_status(args):
     if not args.run_dir:
         sys.exit("status needs RUN_DIR (or run.dir in the config)")
-    plan, _, prefixes = load_plan(args.run_dir)
-    done, conflicts, duplicates = read_journal(args.run_dir)
+    plan = load_plan(args.run_dir)[0]
+    closed = read_verified(args.run_dir)
+    k, X = verified_bound(plan, closed)
+    print("every n < %s verified: %d windows of 2^%d from %s (RUN_DIR/verified.txt)"
+          % (hex_log2(X), k, plan["bits"], hex_log2(int(plan.get("start", "0")))))
+    failed = sorted(w for w, ok in closed.items() if not ok)
+    if failed:
+        print("FAILED windows (conflicting results, not counted): %s" % ", ".join(map(str, failed)))
     path = os.path.join(args.run_dir, "status.json")
     if os.path.exists(path):
         with open(path) as f:
             s = json.load(f)
         age = time.time() - s["time"]
         print(status_line(s) + ("" if age < 300 else "  (status %s old)" % fmt_duration(age)))
-    frac = sum(prefixes[u] for u in done) / plan["total_prefixes"]
-    cut = sum(e["c"] for e in done.values())
-    print("journal: %d/%d units, %.4f%% of 2^%d's prefixes; %d duplicate results, %d conflicts"
-          % (len(done), plan["units"], 100 * frac, plan["bits"], duplicates, len(conflicts)))
-    if cut:
-        print("cutoff starts: %d so far (%.3g GB); at this density the run ends with about %.3g (%.3g GB)"
-              % (cut, cut * 12e-9, cut / frac, cut / frac * 12e-9))
 
 
 # -- CPU binding ------------------------------------------------------------------------
@@ -836,7 +996,10 @@ class GpuWorker(threading.Thread):
         self.id = "%s/gpu%s/%d.%d" % (socket.gethostname(), gpu, os.getpid(), slot)
         self.events = queue.Queue()
         self.inflight = collections.OrderedDict()   # unit -> case line, in the binary
+        self.waiting = collections.deque()          # [unit, case, start]: held for a binary with another start
         self.unsent = collections.deque()           # finished results not yet acknowledged
+        self.bin_start = agent.first_start          # the binary's COLLATZ_START (not `start`: Thread.start)
+        self.closing = False                        # stdin closed: the binary finishes its units and exits
         self.proc = None
         self.gen = 0
         self.restarts = 0
@@ -851,15 +1014,17 @@ class GpuWorker(threading.Thread):
                                      % (socket.gethostname(), gpu, os.getpid(), slot))
 
     # -- the binary ---------------------------------------------------------------------
-    def start_binary(self):
+    def start_binary(self, start):
         self.gen += 1
+        self.bin_start = start
+        self.closing = False
         env = dict(os.environ)
-        env.update({"COLLATZ_STREAM": "1", "COLLATZ_THREADS": str(self.threads)})
+        env.update({"COLLATZ_STREAM": "1", "COLLATZ_THREADS": str(self.threads), "COLLATZ_START": str(start)})
         if self.gpu is not None:
             env["CUDA_VISIBLE_DEVICES"] = str(self.gpu)
         logf = open(self.log_path, "ab")
-        logf.write(("\n=== %s start gen %d, %d threads, CPUs %s\n"
-                    % (time.strftime("%Y-%m-%d %H:%M:%S"), self.gen, self.threads,
+        logf.write(("\n=== %s start gen %d, COLLATZ_START 0x%X, %d threads, CPUs %s\n"
+                    % (time.strftime("%Y-%m-%d %H:%M:%S"), self.gen, start, self.threads,
                        "all" if self.cpus is None else ",".join(map(str, self.cpus)))).encode())
         logf.flush()
         cpus = ",".join(map(str, self.cpus)) if self.cpus else ""
@@ -873,6 +1038,7 @@ class GpuWorker(threading.Thread):
 
     def read_binary(self, proc, gen):
         out = proc.stdout
+        start = -1   # the start this binary reports (in its rules), sent with each result
         try:
             while True:
                 line = out.readline()
@@ -889,11 +1055,13 @@ class GpuWorker(threading.Thread):
                             raise EOFError("truncated cutoff block")
                         payload += chunk
                     self.events.put(("done", gen, {"unit": unit, "hash": h, "prefixes": p, "cutoffs": c,
-                                                   "seconds": sec}, payload))
+                                                   "seconds": sec, "start": str(start)}, payload))
                 elif tag == "P":
                     self.events.put(("progress", gen, int(fields[1])))
                 elif tag == "R":
-                    self.events.put(("ready", gen, dict(f.split("=", 1) for f in fields[1:])))
+                    ready = dict(f.split("=", 1) for f in fields[1:])
+                    start = split_rules(ready.get("rules"))[1]
+                    self.events.put(("ready", gen, ready))
                 else:
                     self.events.put(("garbage", gen, line[:200]))
         except Exception as e:  # a protocol error ends this binary
@@ -912,6 +1080,29 @@ class GpuWorker(threading.Thread):
         except (BrokenPipeError, OSError):
             pass  # the exit event follows
 
+    def close_binary(self):
+        """No more units for this binary: it finishes the ones it holds, then exits."""
+        self.closing = True
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+
+    def restart(self):
+        """A new binary: for the waiting units' window if any wait (and feed it those), else
+        with the same start."""
+        if not self.waiting:
+            self.start_binary(self.bin_start)
+            return
+        start = self.waiting[0][2]
+        self.agent.say("gpu %s: switching the binary to the window from 0x%X" % (self.gpu, start))
+        self.start_binary(start)
+        units = [[g, case] for g, case, s in self.waiting if s == start]
+        self.waiting = collections.deque(x for x in self.waiting if x[2] != start)
+        self.feed(units)
+        if self.waiting:
+            self.close_binary()
+
     def log_tail(self, n=12):
         try:
             with open(self.log_path, "rb") as f:
@@ -926,7 +1117,8 @@ class GpuWorker(threading.Thread):
         conn = Connection(host, port)
         conn.send({"op": "hello", "protocol": PROTOCOL, "token": token, "worker": self.id,
                    "host": socket.gethostname(), "gpu": self.gpu, "bits": int(self.ready["maxbits"]),
-                   "rules": self.ready["rules"], "threads": self.threads, "inflight": list(self.inflight)})
+                   "rules": self.ready["rules"], "threads": self.threads,
+                   "inflight": list(self.inflight) + [x[0] for x in self.waiting]})
         reply = conn.recv()
         if not reply.get("ok"):
             conn.close()
@@ -963,7 +1155,7 @@ class GpuWorker(threading.Thread):
 
     def loop(self):
         a = self.agent
-        self.start_binary()
+        self.start_binary(self.bin_start)
         next_connect = 0.0
         next_progress = 0.0
         backoff = 1.0
@@ -1011,12 +1203,18 @@ class GpuWorker(threading.Thread):
                         self.conn.send({"op": "progress", "gen": self.gen, "prefixes": self.progress,
                                         "inflight": list(self.inflight)})
                         next_progress = now + a.progress_every
-                    want = a.prefetch + 1 - len(self.inflight)
-                    if (want > 0 and not self.finished and not a.draining.is_set() and self.ready
+                    want = a.prefetch + 1 - len(self.inflight) - len(self.waiting)
+                    if (want > 0 and not self.finished and not a.draining.is_set() and self.ready and not self.closing
                             and self.proc.poll() is None and now >= getattr(self, "next_get", 0)):
                         reply = self.rpc({"op": "get", "n": want})
                         if reply.get("units"):
-                            self.feed(reply["units"])
+                            start = int(reply["start"])
+                            if start == self.bin_start:
+                                self.feed(reply["units"])
+                            else:
+                                # Another window: finish the units held, then restart the binary.
+                                self.waiting.extend([g, case, start] for g, case in reply["units"])
+                                self.close_binary()
                         elif reply.get("finished") or reply.get("drain"):
                             self.finished = True
                         else:
@@ -1067,6 +1265,9 @@ class GpuWorker(threading.Thread):
                 lost = list(self.inflight)
                 if code == 0 and not lost and (self.finished or a.draining.is_set()):
                     return
+                if code == 0 and not lost and self.closing and self.waiting and not a.kill_now.is_set():
+                    self.restart()   # done with its window: on to the waiting units' window
+                    continue
                 tail = self.log_tail()
                 a.say("gpu %s: binary exited with code %s holding %d units: %s" % (self.gpu, code, len(lost), tail))
                 if self.conn is not None:
@@ -1086,7 +1287,7 @@ class GpuWorker(threading.Thread):
                     continue
                 self.restarts += 1
                 time.sleep(min(60, 5 * self.restarts))
-                self.start_binary()
+                self.restart()
 
 
 def resolve_gpus(spec):
@@ -1131,6 +1332,7 @@ class Agent:
         self.prefixes = 0
         self.units_done = 0
         self.plan = None
+        self.first_start = 0
         self.log_dir = args.log_dir or (os.path.join(args.run_dir, "logs") if args.run_dir else "hero-logs")
         os.makedirs(self.log_dir, exist_ok=True)
 
@@ -1153,6 +1355,15 @@ class Agent:
 
     def run(self):
         args = self.args
+        # Start each binary for the window units will come from; a wrong guess only costs a restart.
+        try:
+            s = ask_status(*self.address(), timeout=10)
+        except (OSError, ValueError, KeyError):
+            s = None
+        if s and s.get("next_start") is not None:
+            self.first_start = int(s["next_start"])
+        elif args.run_dir and os.path.exists(os.path.join(args.run_dir, "plan.json")):
+            self.first_start = int(load_plan(args.run_dir)[0].get("start", "0"))
         gpus, physical = resolve_gpus(args.gpus)
         binding = plan_binding(gpus, physical, args.bind, args.cpus)
         workers = []
@@ -1234,10 +1445,14 @@ def cmd_work(args):
 # Final result
 
 def cmd_finalize(args):
+    """One window's result from its journal, and optionally its cutoff starts as hex."""
     if not args.run_dir:
         sys.exit("finalize needs RUN_DIR (or run.dir in the config)")
     plan, cases, prefixes = load_plan(args.run_dir)
-    done, conflicts, duplicates = read_journal(args.run_dir)
+    wdir = window_dir(args.run_dir, args.window)
+    if not os.path.isdir(wdir):
+        sys.exit("window %d has not been started (%s)" % (args.window, wdir))
+    done, conflicts, duplicates = read_journal(wdir)
     missing = [u for u in range(len(cases)) if u not in done]
     h, p, c = 0, 0, 0
     for u, e in done.items():
@@ -1245,7 +1460,7 @@ def cmd_finalize(args):
         p += e["p"]
         c += e["c"]
     ok = not missing and not conflicts and p == plan["total_prefixes"]
-    blob_path = os.path.join(args.run_dir, "cutoffs.bin")
+    blob_path = os.path.join(wdir, "cutoffs.bin")
     if args.hex:
         starts = []
         with open(blob_path, "rb") as blob, open(args.hex, "w") as out:
@@ -1265,13 +1480,11 @@ def cmd_finalize(args):
                         out.write("%X%08X%08X\n" % (hi, mid, lo))
             for hi, mid, lo in sorted(starts):
                 out.write("%X%08X%08X\n" % (hi, mid, lo))
-    result = {"bits": plan["bits"], "source": plan["source"], "units": len(cases), "units_done": len(done),
-              "missing": len(missing), "conflicts": len(conflicts), "duplicates_checked": duplicates,
-              "prefixes": p, "planned_prefixes": plan["total_prefixes"], "cutoff_starts": c,
-              "hash": "%X" % h, "complete": ok}
-    write_atomic(os.path.join(args.run_dir, "result.json"), json.dumps(result, indent=2) + "\n")
-    print("Units %d/%d, prefixes %d of %d planned, cutoff starts %d, duplicates %d (all agreeing), conflicts %d."
-          % (len(done), len(cases), p, plan["total_prefixes"], c, duplicates, len(conflicts)))
+    start = int(plan.get("start", "0")) + (args.window << plan["bits"])
+    print("Window %d [0x%X, 0x%X): units %d/%d, prefixes %d of %d planned, cutoff starts %d, duplicates %d "
+          "(all agreeing), conflicts %d."
+          % (args.window, start, start + (1 << plan["bits"]), len(done), len(cases), p, plan["total_prefixes"], c,
+             duplicates, len(conflicts)))
     if missing:
         print("INCOMPLETE: %d units missing, e.g. %s" % (len(missing), missing[:10]))
     print("Complete hash = %X.%s" % (h, "" if ok else " (NOT FINAL)"))
@@ -1291,7 +1504,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 CONFIG_DEFAULTS = collections.OrderedDict([
     ("run", collections.OrderedDict([
-        ("dir", ""), ("bits", "72"), ("unit_minutes", "1"), ("rate", "6e8"), ("require_check", "yes")])),
+        ("dir", ""), ("bits", "70"), ("start", "0"), ("unit_minutes", "1"), ("rate", "6e8"), ("require_check", "yes")])),
     ("build", collections.OrderedDict([
         ("arch", "auto"), ("nvcc", "auto"), ("lookahead", "32"), ("wide_groups", "16"), ("narrow_bits", ""),
         ("jump", "13"), ("cutoff", "123"), ("merge", "1"), ("window_shift", "0"), ("preimage_mod", "81"), ("fast", "yes"),
@@ -1299,10 +1512,10 @@ CONFIG_DEFAULTS = collections.OrderedDict([
     ("node", collections.OrderedDict()),
     ("coordinator", collections.OrderedDict()),
     ("sweep", collections.OrderedDict([
-        ("cases", "benchmark-data/shards72-timing.txt"), ("bits", "72"), ("repeats", "2"),
+        ("cases", "benchmark-data/shards70-timing.txt"), ("bits", "70"), ("repeats", "2"),
         ("variants", "base"), ("out", "")])),
     ("check", collections.OrderedDict([
-        ("small_bits", "32 36"), ("cases", "benchmark-data/shards72-timing.txt"), ("bits", "72"),
+        ("small_bits", "32 36"), ("cases", "benchmark-data/shards70-timing.txt"), ("bits", "70"),
         ("ref_threads", "auto")])),
 ])
 CONFIG_COMMANDS = {"run": "plan", "node": "work", "coordinator": "serve"}
@@ -1672,6 +1885,18 @@ def case_prefixes(bits, text):
     return total
 
 
+def sample_env(cfg, bits):
+    """COLLATZ_START for sample runs: run.start, so speeds and spot checks are at the run's height."""
+    try:
+        start = parse_start(cfg.get("run", "start"))
+    except ValueError as e:
+        sys.exit("run.start: %s" % e)
+    why = check_start(start, bits)
+    if why:
+        sys.exit("run.start = %s for the 2^%d sample: %s" % (hex_log2(start), bits, why))
+    return {"COLLATZ_START": str(start)}, start
+
+
 def node_slots(cfg, max_slots=None):
     """[(gpu, cpus, threads)] for this node from [node] gpus, bind, cpus, threads."""
     w = cfg.explicit("node")
@@ -1705,6 +1930,7 @@ SWEEP_VARIANTS = collections.OrderedDict([
     ("k15exp", "jump=15 gpu_expand=10"),
     ("ctz", "extra=-DARU_SHARD_CTZ=1"),
     ("pow3", "extra=-DARU_SHARD_POW3=0"),
+    ("b32", "lookahead=32"),                     # 8 GiB; against a B=34 base (the 2^70 windows' choice)
     ("b34", "lookahead=34"),                     # 32 GiB of HBM and host RAM per process
     ("b36", "lookahead=36"),                     # 128 GiB
     ("b37w8", "lookahead=37 wide_groups=8 narrow_bits=32"),   # 132 GiB; groups 0-7 hold 99.8%
@@ -1751,6 +1977,7 @@ def cmd_sweep(args):
     with open(cases) as f:
         text = f.read()
     prefixes = case_prefixes(bits, text)
+    env, start = sample_env(cfg, bits)
     repeats = args.repeats or cfg.int("sweep", "repeats")
     out = os.path.abspath(args.out or cfg.get("sweep", "out") or time.strftime("sweep-%Y%m%d-%H%M%S"))
     os.makedirs(out, exist_ok=True)
@@ -1765,8 +1992,8 @@ def cmd_sweep(args):
             continue
         seen[key] = name
         variants.append({"name": name, "spec": spec, "threads": threads, "overrides": overrides})
-    log("sweep: %d variants x %d runs on %s (%d prefixes, 2^%d), GPUs %s, results in %s"
-        % (len(variants), repeats, cases, prefixes, bits, ",".join(s[0] for s in slots), out))
+    log("sweep: %d variants x %d runs on %s (%d prefixes, 2^%d, start %s), GPUs %s, results in %s"
+        % (len(variants), repeats, cases, prefixes, bits, hex_log2(start), ",".join(s[0] for s in slots), out))
     built = build_all([v["spec"] for v in variants], os.path.join(out, "bin"))
     for v in variants:
         v["binary"] = built[v["spec"].name]
@@ -1787,7 +2014,7 @@ def cmd_sweep(args):
             except queue.Empty:
                 return
             stem = os.path.join(out, "%s.%d" % (v["name"], r))
-            res = run_binary(v["binary"], text, stem + ".hex", stem + ".err", gpu, cpus, v["threads"] or threads)
+            res = run_binary(v["binary"], text, stem + ".hex", stem + ".err", gpu, cpus, v["threads"] or threads, env)
             res.update(gpu=gpu, threads=v["threads"] or threads, repeat=r)
             v["runs"].append(res)
             log("sweep: %-9s run %d on GPU %s: %s s, hash %s, rc %d"
@@ -1827,8 +2054,9 @@ def cmd_sweep(args):
         rows.append(row)
 
     base = rows[0]["best"]["compute_s"] if rows and rows[0]["best"] else None
-    lines = ["Sweep of %s (2^%d, %d prefixes), best of %d, GPUs %s, %s"
-             % (cases, bits, prefixes, repeats, ",".join(s[0] for s in slots), time.strftime("%Y-%m-%d %H:%M")),
+    lines = ["Sweep of %s (2^%d from %s, %d prefixes), best of %d, GPUs %s, %s"
+             % (cases, bits, hex_log2(start), prefixes, repeats, ",".join(s[0] for s in slots),
+                time.strftime("%Y-%m-%d %H:%M")),
              "%-10s %-26s %4s %9s %8s %11s %7s %-9s %8s  %s"
              % ("variant", "rules", "thr", "compute_s", "setup_s", "prefixes/s", "vs base", "hash", "cutoffs", "check")]
     for row in rows:
@@ -1933,16 +2161,17 @@ def cmd_check(args):
         log("check: 2^%d: %s (reference %s, program %s, %s cutoffs, %s whole-batch spot checks, %.0f s)"
             % (n, "PASS" if good else "FAIL", ref_hash, res["hash"], res["cutoffs"], res["spot_checks"], time.time() - t0))
     stem = os.path.join(out, "sample")
-    a = run_binary(bins[sample_spec.name], sample, stem + ".hex", stem + ".err", gpu, cpus, threads)
-    f = run_binary(bins[sample_forced.name], sample, stem + ".forced.hex", stem + ".forced.err", gpu, cpus, threads)
+    senv, start = sample_env(cfg, sbits)
+    a = run_binary(bins[sample_spec.name], sample, stem + ".hex", stem + ".err", gpu, cpus, threads, senv)
+    f = run_binary(bins[sample_forced.name], sample, stem + ".forced.hex", stem + ".forced.err", gpu, cpus, threads, senv)
     same = sorted_lines(stem + ".hex") == sorted_lines(stem + ".forced.hex")
     good = a["rc"] == 0 and f["rc"] == 0 and a["hash"] and a["hash"] == f["hash"] and same
     ok = ok and bool(good)
-    results["sample"] = {"cases": cases, "bits": sbits, "hash": a["hash"], "forced_hash": f["hash"],
+    results["sample"] = {"cases": cases, "bits": sbits, "start": str(start), "hash": a["hash"], "forced_hash": f["hash"],
                          "cutoffs": a["cutoffs"], "cutoffs_equal": same, "spot_checks": f["spot_checks"],
                          "rc": [a["rc"], f["rc"]], "compute_s": a["compute_s"], "passed": bool(good)}
-    log("check: sample: %s (hash %s, forced spot checks %s with hash %s, %d cutoffs)"
-        % ("PASS" if good else "FAIL", a["hash"], f["spot_checks"], f["hash"], a["cutoffs"]))
+    log("check: sample from %s: %s (hash %s, forced spot checks %s with hash %s, %d cutoffs)"
+        % (hex_log2(start), "PASS" if good else "FAIL", a["hash"], f["spot_checks"], f["hash"], a["cutoffs"]))
     record = {"passed": ok, "id": spec.id, "rules": spec.rules, "arch": spec.arch, "settings": spec.settings,
               "source_sha256": source_digest(), "host": socket.gethostname(), "gpu": gpu,
               "time": time.strftime("%Y-%m-%d %H:%M:%S"), "results": results}
@@ -1954,8 +2183,8 @@ def cmd_check(args):
                 write_atomic(path, json.dumps(record, indent=2) + "\n")
             except OSError:
                 pass
-        print("Check PASSED for build %s (%s). Gate: 2^%d sample hash %s with %d cutoffs."
-              % (spec.id, spec.rules, sbits, a["hash"], a["cutoffs"]))
+        print("Check PASSED for build %s (%s). Gate: 2^%d sample from %s, hash %s with %d cutoffs."
+              % (spec.id, spec.rules, sbits, hex_log2(start), a["hash"], a["cutoffs"]))
     else:
         print("Check FAILED for build %s; see %s" % (spec.id, out))
     sys.exit(0 if ok else 1)
@@ -1964,16 +2193,20 @@ def cmd_check(args):
 # ---------------------------------------------------------------------------------------
 # run: everything one node does, with one command
 
+def ask_status(host, port, token, timeout=10):
+    c = Connection(host, port, timeout=timeout)
+    c.send({"op": "ctl", "cmd": "status", "token": token, "protocol": PROTOCOL})
+    reply = c.recv()
+    c.close()
+    return reply.get("status") if reply.get("ok") else None
+
+
 def coordinator_status(run_dir, timeout=10):
     """The coordinator's status if it answers, else None."""
     try:
         with open(os.path.join(run_dir, "coordinator.json")) as f:
             info = json.load(f)
-        c = Connection(info["host"], info["port"], timeout=timeout)
-        c.send({"op": "ctl", "cmd": "status", "token": info["token"], "protocol": PROTOCOL})
-        reply = c.recv()
-        c.close()
-        return reply.get("status") if reply.get("ok") else None
+        return ask_status(info["host"], info["port"], info["token"], timeout)
     except (OSError, ValueError, KeyError):
         return None
 
@@ -2010,7 +2243,16 @@ def cmd_run(args):
         time.sleep(5)
     plan = load_plan(run_dir)[0]
     if plan["bits"] != cfg.int("run", "bits"):
-        sys.exit("%s holds a plan for 2^%d but the config says run.bits = %s" % (run_dir, plan["bits"], cfg.get("run", "bits")))
+        sys.exit("%s holds a plan for windows of 2^%d but the config says run.bits = %s"
+                 % (run_dir, plan["bits"], cfg.get("run", "bits")))
+    try:
+        start = parse_start(cfg.get("run", "start"))
+    except ValueError as e:
+        sys.exit("run.start: %s" % e)
+    if start != int(plan.get("start", "0")):
+        sys.exit("%s holds a run from %s but the config says run.start = %s (a run's start never changes; "
+                 "give a new run.dir to start elsewhere)" % (run_dir, hex_log2(int(plan.get("start", "0"))),
+                                                             cfg.get("run", "start")))
     spec = BuildSpec.from_config(cfg, plan["bits"])
     if leader and cfg.bool("run", "require_check") and not args.unchecked:
         if not any(os.path.exists(p) for p in check_record_paths(run_dir, spec)):
@@ -2045,17 +2287,12 @@ def cmd_run(args):
         binary = ensure_binary(spec, os.path.join(run_dir, "bin"))
     log(me, "coordinator up: %s" % status_line(status))
 
-    t_work = None
-    if status["units_done"] < status["units"]:
-        wargv = ["work", run_dir, "--binary", binary] + args.config_argv
-        if args.hours is not None:
-            wargv += ["--hours", str(args.hours)]
-        t_work = time.time()
-        code = Agent(parse_args(wargv)).run()
-        t_work = time.time() - t_work
-    else:
-        log(me, "nothing to run: %s already holds a finished run (give a new run.dir to start over)" % run_dir)
-        code = 0
+    wargv = ["work", run_dir, "--binary", binary] + args.config_argv
+    if args.hours is not None:
+        wargv += ["--hours", str(args.hours)]
+    t_work = time.time()
+    code = Agent(parse_args(wargv)).run()
+    t_work = time.time() - t_work
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
@@ -2077,19 +2314,12 @@ def cmd_run(args):
                 serve.wait(timeout=120)
         except KeyboardInterrupt:
             log(me, "leaving the coordinator running (pid %d)" % serve.pid)
-    done, conflicts, _ = read_journal(run_dir)
-    if len(done) == plan["units"] and not conflicts:
-        fargs = argparse.Namespace(run_dir=run_dir, hex=None, sort=False)
-        try:
-            cmd_finalize(fargs)
-        except SystemExit as e:
-            code = code or e.code
-    else:
-        log(me, "%d/%d units done; run the same command again to continue" % (len(done), plan["units"]))
-    if t_work is not None:
-        wall = time.time() - t_cmd
-        log(me, "this session: %s wall (%.1f s), of which GPU work %s (%.1f s)"
-            % (fmt_duration(wall), wall, fmt_duration(t_work), t_work))
+    k, X = verified_bound(plan, read_verified(run_dir))
+    log(me, "every n < %s verified (%d windows of 2^%d); run the same command again to continue"
+        % (hex_log2(X), k, plan["bits"]))
+    wall = time.time() - t_cmd
+    log(me, "this session: %s wall (%.1f s), of which GPU work %s (%.1f s)"
+        % (fmt_duration(wall), wall, fmt_duration(t_work), t_work))
     sys.exit(code)
 
 
@@ -2108,7 +2338,7 @@ def build_parser():
         subs[name] = sub.add_parser(name, parents=[common], **kw)
         return subs[name]
 
-    s = add("run", help="one command per node: plan, build, serve or join, work, finalize")
+    s = add("run", help="one command per node: plan, build, serve or join, work; prints X at the end")
     s.add_argument("run_dir", nargs="?")
     s.add_argument("--hours", type=float, help="drain after this many hours (overrides node.hours)")
     s.add_argument("--join", action="store_true", help="never plan or start a coordinator; wait for them")
@@ -2136,8 +2366,9 @@ def build_parser():
 
     s = add("plan", help="split the range into work units")
     s.add_argument("run_dir", nargs="?")
-    s.add_argument("--bits", type=int, help="N: verify up to 2^N (the binary's ARU_MAXBITS)")
-    s.add_argument("--cases", help="plan over these case lines instead of the whole range")
+    s.add_argument("--bits", type=int, help="N: the window size 2^N (the binary's ARU_MAXBITS)")
+    s.add_argument("--start", default="0", help="S, where the first window starts, e.g. 2^73 (a multiple of 2^(N-10))")
+    s.add_argument("--cases", help="plan over these case lines instead of the whole range (tests)")
     s.add_argument("--unit-minutes", type=float, help="unit size in minutes of one GPU at --rate")
     s.add_argument("--units", type=int, help="about this many units instead")
     s.add_argument("--target-prefixes", type=int, help="largest unit, in prefixes (overrides the others)")
@@ -2157,10 +2388,6 @@ def build_parser():
     s.add_argument("--window", type=float, default=600, help="seconds the speed is averaged over")
     s.add_argument("--lease-timeout", type=float, default=600,
                    help="a worker silent this long is dropped and its units requeued")
-    s.add_argument("--no-backups", dest="backups", action="store_false",
-                   help="no duplicate copies of the last units on idle GPUs")
-    s.add_argument("--backup-after", type=float, default=60,
-                   help="endgame: copy a unit to an idle GPU once it has been held this long")
     s.add_argument("--ignore-sigint", action="store_true", help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_serve)
 
@@ -2186,7 +2413,7 @@ def build_parser():
                    help="SIGTERM drains like SIGINT instead of stopping at once")
     s.set_defaults(func=cmd_work)
 
-    s = add("status", help="print the last status line and journal totals")
+    s = add("status", help="print X (every n < X verified) and the last status line")
     s.add_argument("run_dir", nargs="?")
     s.set_defaults(func=cmd_status)
 
@@ -2198,8 +2425,9 @@ def build_parser():
     s.add_argument("--token")
     s.set_defaults(func=cmd_ctl)
 
-    s = add("finalize", help="check every unit is done and print the run's hash")
+    s = add("finalize", help="one window's hash and cutoff count from its journal; --hex lists its cutoff starts")
     s.add_argument("run_dir", nargs="?")
+    s.add_argument("--window", type=int, required=True, help="window number (0 starts at run.start)")
     s.add_argument("--hex", help="also write every cutoff start as hex, unit by unit")
     s.add_argument("--sort", action="store_true", help="sort the --hex output (in memory)")
     s.set_defaults(func=cmd_finalize)
@@ -2225,7 +2453,7 @@ def parse_args(argv):
         defaults = {}
         items = collections.OrderedDict(cfg.explicit(section))
         if section == "run" and (cfg.path or cfg.sets):
-            for key in ("bits", "unit_minutes", "rate"):
+            for key in ("bits", "start", "unit_minutes", "rate"):
                 items.setdefault(key, cfg.get("run", key))
         for key, value in items.items():
             if key in actions:

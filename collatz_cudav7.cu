@@ -226,6 +226,98 @@ __constant__ u32 THREEPOWERS_DEV[16] = {1, 3, 9, 27, 81, 243, 729, 2187, 6561, 1
 u128 THREEPOWERS[80]; // Initialised in main()
 
 #define MAXBITSINITIAL (MAXBITS - LASTBITS)
+
+// The window: COLLATZ_START = S (default 0) verifies [S, S + 2^MAXBITS) instead of
+// [0, 2^MAXBITS), assuming every n < S converges. Start base + suffix 2^MAXBITSINITIAL
+// (base < 2^MAXBITSINITIAL from step 1, suffix < 2^10 from step 2) becomes
+// base + (suffix + START_HIGH) 2^MAXBITSINITIAL, so S must be a multiple of
+// 2^MAXBITSINITIAL. Steps 1-3 depend on the low bits of a start only through the tree,
+// which is the same for every window; the suffix enters as a number (the seed, the limits,
+// the lookahead index, the preimage row), and those take the shifted value.
+u128 START = 0;
+u32 START_HIGH = 0; // S >> MAXBITSINITIAL
+constexpr u32 START_MAX_BITS = 86; // S + 2^MAXBITS <= 2^86: values entering step 3 stay below 2^(86 + 36)
+
+static std::string u128_hex(u128 v) {
+    char text[40];
+    if (v >> 64) snprintf(text, sizeof(text), "%llX%016llX", (unsigned long long)(v >> 64), (unsigned long long)u64(v));
+    else snprintf(text, sizeof(text), "%llX", (unsigned long long)u64(v));
+    return text;
+}
+
+// Terms joined by '+': decimal, 0x hex, 2^k, or a*2^k (e.g. 2^73, 0x200000000000000000000, 5*2^70).
+static bool parse_u128(const char* text, u128& out) {
+    out = 0;
+    const char* p = text;
+    for (;;) {
+        u128 term = 1;
+        bool have = false;
+        if (p[0] != '2' || p[1] != '^') {
+            const bool hex = p[0] == '0' && (p[1] == 'x' || p[1] == 'X');
+            if (hex) p += 2;
+            term = 0;
+            for (;; ++p) {
+                int d = -1;
+                if (*p >= '0' && *p <= '9') d = *p - '0';
+                else if (hex && *p >= 'a' && *p <= 'f') d = *p - 'a' + 10;
+                else if (hex && *p >= 'A' && *p <= 'F') d = *p - 'A' + 10;
+                if (d < 0) break;
+                const u128 next = term * (hex ? 16 : 10) + d;
+                if (next / (hex ? 16 : 10) != term) return false;
+                term = next;
+                have = true;
+            }
+            if (!have) return false;
+            if (*p == '*') ++p; else goto add;
+            if (p[0] != '2' || p[1] != '^') return false;
+        }
+        {
+            p += 2;
+            int k = 0;
+            if (*p < '0' || *p > '9') return false;
+            while (*p >= '0' && *p <= '9') k = 10 * k + (*p++ - '0');
+            if (k > 126 || (term >> (127 - k)) != 0) return false;
+            term <<= k;
+        }
+    add:
+        if (out + term < out) return false;
+        out += term;
+        if (*p == 0) return true;
+        if (*p++ != '+') return false;
+    }
+}
+
+// Reads COLLATZ_START; exits with a message if it cannot be used.
+static void read_start() {
+    const char* text = std::getenv("COLLATZ_START");
+    if (!text || !*text) return;
+    u128 s;
+    if (!parse_u128(text, s)) {
+        fprintf(stderr, "COLLATZ_START=%s: give decimal, 0x hex, 2^k or a*2^k, joined by +\n", text);
+        std::exit(EXIT_FAILURE);
+    }
+    const u128 step = u128(1) << MAXBITSINITIAL;
+    if (s % step != 0) {
+        fprintf(stderr, "COLLATZ_START=%s: must be a multiple of 2^%u (= 2^(N - 10) at N = %u)\n",
+                text, MAXBITSINITIAL, MAXBITS);
+        std::exit(EXIT_FAILURE);
+    }
+    if ((s >> MAXBITS) >= (u128(1) << (START_MAX_BITS - MAXBITS)) - 1
+        || (s >> MAXBITSINITIAL) >= u128((1u << 28) - (1u << LASTBITS))) {
+        // The kernel keeps suffix + START_HIGH in 32 bits, and 9 times it for the 8 mod 9 limit.
+        fprintf(stderr, "COLLATZ_START=%s: the window must end at or below 2^%u and 2^(N + 18)\n",
+                text, START_MAX_BITS);
+        std::exit(EXIT_FAILURE);
+    }
+#if !ARU_SHARD_WORDS
+    if (s != 0) {
+        fprintf(stderr, "COLLATZ_START needs the shard kernel (ARU_SHARD_WORDS != 0)\n");
+        std::exit(EXIT_FAILURE);
+    }
+#endif
+    START = s;
+    START_HIGH = u32(s >> MAXBITSINITIAL);
+}
 #define ONETHIRD 2863311531 // Inverse to 3 in the units of Z/(2^32)
 #define ONETHIRD64 0xAAAAAAAAAAAAAAABull // Inverse to 3 in the units of Z/(2^64)
 #define THREEPOWEROFFSET (MAXBITSINITIAL * NUMERATOR / DENOMINATOR + 1)
@@ -410,6 +502,7 @@ int main() {
     setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
     using Clock = std::chrono::steady_clock;
     const auto setup_start = Clock::now();
+    read_start();
     // We initialise THREEPOWERS. There is probably a way to do it at compile time.
     u128 a = 1; THREEPOWERS[0] = a;
     for (isize i = 1; i < 80; i++) { a *= 3; THREEPOWERS[i] = a; }
@@ -428,6 +521,13 @@ int main() {
 
     CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync));
     CUDA_CHECK(cudaFree(0));
+#if ARU_SHARD_WORDS
+    CUDA_CHECK(cudaMemcpyToSymbol(SHARD_HIGH, &START_HIGH, sizeof(START_HIGH)));
+#endif
+    if (START != 0) {
+        fprintf(stderr, "Window: [0x%s, 0x%s + 2^%u), assuming every n < 0x%s converges.\n",
+                u128_hex(START).c_str(), u128_hex(START).c_str(), MAXBITS, u128_hex(START).c_str());
+    }
 #if ARU_SHARD_WORDS == 6
     {   // Per-group constants for records that carry their group.
         uint3 power[16];
@@ -1034,11 +1134,11 @@ void precompute(PrecomputedData* data, u32* d_flat) {
         fprintf(stderr, "Lookahead bitvectors match the CPU reference.\n");
     }
 
-    // The preimage sieve: row r, bit i keeps start = base + i 2^MAXBITSINITIAL for
+    // The preimage sieve: row r, bit i keeps start = base + START + i 2^MAXBITSINITIAL for
     // base = r mod PREIMAGE_MOD.
     const u32 step = u32(((u128)1 << MAXBITSINITIAL) % PREIMAGE_MOD);
     for (u32 r = 0; r < PREIMAGE_MOD; r++) {
-        u32 residue = r;
+        u32 residue = u32((r + START % PREIMAGE_MOD) % PREIMAGE_MOD);
         for (u32 i = 0; i < (1u << LASTBITS); i++) {
             if (preimage_kept(residue)) TABLES.mod9sieve[r][i/32] |= (u32)1 << (i % 32);
             residue = (residue + step) % PREIMAGE_MOD;
@@ -1325,13 +1425,13 @@ static void report_cpu_cutoff(PrecomputedData* data, u128 base) {
 // is rare. We also use these for spot checking the hash.
 u32 search2(u128 base, u32 threepower, u128 number, PrecomputedData* data, u32 bigindex) {
     u32 hash = 0;
-    isize redmod9 = u64(base % PREIMAGE_MOD);
+    isize redmod9 = u64(base % PREIMAGE_MOD); // the rows already allow for START
 
 
     for (isize a = 0; a < LASTBITSTEPS; a++) {
         u32 temp = TABLES.mod9sieve[redmod9][a];
         if (bigindex < 16) {
-            const u64 index = (TABLES.magicnumbers[bigindex] * u64(number)) & lookahead_mask(bigindex);
+            const u64 index = (TABLES.magicnumbers[bigindex] * u64(number) + START_HIGH) & lookahead_mask(bigindex);
             const u32 offset = index % 32;
             const u32* bv = TABLES.bv(bigindex);
             if (offset == 0) {
@@ -1341,7 +1441,7 @@ u32 search2(u128 base, u32 threepower, u128 number, PrecomputedData* data, u32 b
             }
         }
         while (temp != 0) {
-            u128 highbits = 32 * a + ctzu32(temp);
+            u128 highbits = 32 * a + ctzu32(temp) + START_HIGH;
             temp &= temp-1;
             // Pair p = { base + (highbits << MAXBITSINITIAL), number + (highbits * THREEPOWERS[threepower]), };
             hash ^= search3(base + (highbits << MAXBITSINITIAL), number + (highbits * THREEPOWERS[threepower]), data);

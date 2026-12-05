@@ -78,11 +78,12 @@ static std::string stream_rules() {
     char text[256];
     snprintf(text, sizeof(text), "B%u/%u/%u-K%u-M%d-P%u-C%u", ARU_LOOKAHEAD_BITS, ARU_LOOKAHEAD_WIDE_GROUPS,
              ARU_LOOKAHEAD_NARROW_BITS, ARU_JUMP_BITS, ARU_MERGE_EXITS, ARU_PREIMAGE_MOD, CUTOFFPOWER);
+    std::string rules = text;
 #if ARU_WINDOW_SHIFT
-    return std::string(text) + "-W" + std::to_string(ARU_WINDOW_SHIFT);
-#else
-    return text;
+    rules += "-W" + std::to_string(ARU_WINDOW_SHIFT);
 #endif
+    if (START != 0) rules += "-S" + u128_hex(START); // the window start (COLLATZ_START)
+    return rules;
 }
 
 static int run_stream(u32* d_flat, u32* d_mod9, u32 nthreads, double setup_seconds) {

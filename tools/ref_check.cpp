@@ -34,6 +34,48 @@ constexpr int NUM = 306, DEN = 485; // 485/306 > log2(3)
 #endif
 constexpr int CUTOFF_BITS = REF_CUTOFF_BITS, GUARD_BITS = CUTOFF_BITS - 10, A_CAP = 8, B_CAP = 31;
 
+// Terms joined by '+': decimal, 0x hex, 2^k, or a*2^k (e.g. 2^73, 0x200000000000000000000, 5*2^70).
+static bool parse_u128(const char* text, u128& out) {
+    out = 0;
+    const char* p = text;
+    for (;;) {
+        u128 term = 1;
+        bool have = false;
+        if (p[0] != '2' || p[1] != '^') {
+            const bool hex = p[0] == '0' && (p[1] == 'x' || p[1] == 'X');
+            if (hex) p += 2;
+            term = 0;
+            for (;; ++p) {
+                int d = -1;
+                if (*p >= '0' && *p <= '9') d = *p - '0';
+                else if (hex && *p >= 'a' && *p <= 'f') d = *p - 'a' + 10;
+                else if (hex && *p >= 'A' && *p <= 'F') d = *p - 'A' + 10;
+                if (d < 0) break;
+                const u128 next = term * (hex ? 16 : 10) + d;
+                if (next / (hex ? 16 : 10) != term) return false;
+                term = next;
+                have = true;
+            }
+            if (!have) return false;
+            if (*p == '*') ++p; else goto add;
+            if (p[0] != '2' || p[1] != '^') return false;
+        }
+        {
+            p += 2;
+            int k = 0;
+            if (*p < '0' || *p > '9') return false;
+            while (*p >= '0' && *p <= '9') k = 10 * k + (*p++ - '0');
+            if (k > 126 || (term >> (127 - k)) != 0) return false;
+            term <<= k;
+        }
+    add:
+        if (out + term < out) return false;
+        out += term;
+        if (*p == 0) return true;
+        if (*p++ != '+') return false;
+    }
+}
+
 static inline u128 T(u128 x) { return (x & 1) ? (3 * x + 1) / 2 : x / 2; }
 static inline int trailing_ones(u128 x) { int t = 0; while (x & 1) { x >>= 1; t++; } return t; }
 static inline int trailing_zeros(u128 x) { int t = 0; while (!(x & 1)) { x >>= 1; t++; } return t; }
@@ -169,7 +211,7 @@ static void step3(u128 s, u128 m, Result& r) {
     }
 }
 
-static void check_start(u64 n, Result& r) {
+static void check_start(u128 n, Result& r) {
     r.starts++;
     // The case "3 2 2 9 1 0": n = 3 mod 4, two odd steps, Odd-Even-Even in play.
     u128 v = T(T(n));
@@ -209,6 +251,13 @@ int main(int argc, char** argv) {
         fprintf(stderr, "bad arguments\n"); return 1;
     }
     MBI = N - 10;
+    // COLLATZ_START = S, as in the program: check the window [S, S + 2^N) instead of [0, 2^N).
+    u128 start = 0;
+    if (const char* text = std::getenv("COLLATZ_START"); text && *text) {
+        if (!parse_u128(text, start) || start % (u128(1) << MBI) != 0 || (start >> 80) != 0) {
+            fprintf(stderr, "bad COLLATZ_START %s\n", text); return 1;
+        }
+    }
     TPO = MBI * NUM / DEN + 1;
     const u64 quarters = u64(1) << (N - 2); // starts 4q + 3 < 2^N
     const u64 chunk = u64(1) << 20;
@@ -217,7 +266,7 @@ int main(int argc, char** argv) {
     std::vector<std::thread> ts;
     for (int t = 0; t < threads; t++) ts.emplace_back([&, t] {
         for (u64 c; (c = next.fetch_add(chunk)) < quarters;)
-            for (u64 q = c; q < std::min(quarters, c + chunk); q++) check_start(4 * q + 3, res[t]);
+            for (u64 q = c; q < std::min(quarters, c + chunk); q++) check_start(start + 4 * q + 3, res[t]);
     });
     for (auto& t : ts) t.join();
     Result all;

@@ -9,8 +9,9 @@
 #
 # `hero_run.py run` on every node. The first node plans the run if RUN_DIR has no plan
 # yet, builds the binary and starts the coordinator (unless one is already up); the
-# others wait for it and join. Resubmit with any node count to continue: RUN_DIR's
-# journal is the checkpoint, and nodes from several jobs can work on one run.
+# others wait for it and join. The run has no end: resubmit with any node count to
+# continue. RUN_DIR's journals are the checkpoint, nodes from several jobs can work on
+# one run, and RUN_DIR/verified.txt (or `hero_run.py status`) says how far it is verified.
 #
 #   CONFIG=configs/b200.ini sbatch --nodes=4 tools/hero_slurm.sh      # from the repository
 #

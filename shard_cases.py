@@ -1,4 +1,4 @@
-"""Generate reproducible, disjoint samples with the full 72-bit sieve depth."""
+"""Generate reproducible, disjoint samples with the full sieve depth of a 2^N run (N = --bits, default 72)."""
 
 import argparse
 from functools import lru_cache
@@ -7,10 +7,20 @@ from pathlib import Path
 import random
 
 
+# Set by set_bits(): the binary's MAXBITSINITIAL = N - 10 and its 16 GPU odd-count groups,
+# THREEPOWEROFFSET = (N - 10) * 306 // 485 + 1 onwards (40-55 at N = 72, 38-53 at N = 70).
 PREFIX_DEPTH = 62
 FIRST_GPU_GROUP = 40
 PAST_GPU_GROUP = 56
 ROOT = (3, 2, 2, 9, 1, 0)
+
+
+def set_bits(bits):
+    global PREFIX_DEPTH, FIRST_GPU_GROUP, PAST_GPU_GROUP
+    PREFIX_DEPTH = bits - 10
+    FIRST_GPU_GROUP = PREFIX_DEPTH * 306 // 485 + 1
+    PAST_GPU_GROUP = FIRST_GPU_GROUP + 16
+    counts.cache_clear()
 
 
 def pruned(depth, odd, _double_even, evens):
@@ -100,14 +110,18 @@ def edge_case():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--bits", type=int, default=72, help="N of the binary the sample is for (default 72)")
     parser.add_argument("--depth", type=int, default=36)
     parser.add_argument("--shards", type=int, default=8)
     parser.add_argument("--prefix-budget", type=int, default=120_000_000)
     parser.add_argument("--seed", type=int, default=72)
     parser.add_argument("--edge", action="store_true", help="Generate a tiny shard with rare CPU fallback")
     args = parser.parse_args()
+    if not 40 <= args.bits <= 72:
+        parser.error("Require bits 40-72")
+    set_bits(args.bits)
     if not 30 <= args.depth <= PREFIX_DEPTH or args.shards <= 0 or args.prefix_budget <= 0:
-        parser.error("Require depth 30â€“62 and positive shard and prefix budgets")
+        parser.error("Require depth 30-%d and positive shard and prefix budgets" % PREFIX_DEPTH)
     rows = edge_case() if args.edge else sample(args.depth, args.shards, args.prefix_budget, args.seed)
     cases = [{"input": case, "gpu_prefixes": gpu, "cpu_fallback_prefixes": cpu,
               "max_odd_count": largest} for case, gpu, cpu, largest in rows]
@@ -115,11 +129,11 @@ def main():
     args.output.write_text("".join(" ".join(map(str, case["input"])) + "\n" for case in cases),
                            encoding="utf-8")
     depth = rows[0][0][1]
-    manifest = {"bits": 72, "shard_depth": depth, "seed": args.seed, "cases": cases}
+    manifest = {"bits": args.bits, "shard_depth": depth, "seed": args.seed, "cases": cases}
     args.output.with_suffix(".json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"{len(cases)} shards, {sum(c['gpu_prefixes'] for c in cases):,} GPU prefixes, "
           f"{sum(c['cpu_fallback_prefixes'] for c in cases):,} CPU fallback prefixes, "
-          f"{len(cases) * 2**(72-depth):,} covered starts")
+          f"{len(cases) * 2**(args.bits-depth):,} covered starts")
 
 
 if __name__ == "__main__":

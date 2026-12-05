@@ -5,6 +5,13 @@
 static_assert(MAXBITS >= 12 && MAXBITS <= 72 && LASTBITSTEPS == 32);
 static_assert(THREEPOWEROFFSET <= 40 && ARU_THREADS % 32 == 0);
 
+// The window's start S = SHARD_HIGH 2^MAXBITSINITIAL (COLLATZ_START, default 0): start
+// base + suffix 2^MAXBITSINITIAL becomes base + (suffix + SHARD_HIGH) 2^MAXBITSINITIAL. The
+// prefix records depend only on the low MAXBITSINITIAL bits, so only the suffix moves:
+// the seed, the limits and the lookahead index here; the preimage sieve's rows are built
+// for the window on the host (row r is for bases = r mod PREIMAGE_MOD).
+__constant__ u32 SHARD_HIGH;
+
 struct ShardRoot {
     u64 base;
     u32 depth;
@@ -98,10 +105,9 @@ __device__ __forceinline__ u32 shard_ctz(u32 x) { // x != 0
 }
 
 __device__ __forceinline__ ShardStart make_shard_start(ShardPrefix prefix, u32 suffix) {
-    const u64 low = prefix.base | (u64(suffix) << MAXBITSINITIAL);
-    u32 high = 0;
-    if constexpr (MAXBITS > 64) high = suffix >> (64 - MAXBITSINITIAL);
-    return {u32(low), u32(low >> 32), high};
+    const u32 h = suffix + SHARD_HIGH; // < 2^28 (checked on the host)
+    const u64 low = prefix.base | (u64(h) << MAXBITSINITIAL);
+    return {u32(low), u32(low >> 32), u32(u64(h) >> (64 - MAXBITSINITIAL))};
 }
 
 // The kernel works on n, while records hold n + 1 and the descent test stops
@@ -116,6 +122,7 @@ __device__ __forceinline__ ShardPrefix shard_minus_one(ShardPrefix p) {
 }
 
 __device__ __forceinline__ ShardTrajectory seed_shard_trajectory(ShardPrefix p, u32 a, uint3 power) {
+    a += SHARD_HIGH;
     const u64 lo = u64(a) * power.x + p.lo;
     const u64 mid = u64(a) * power.y + p.mid + (lo >> 32);
     const u64 hi = u64(a) * power.z + p.hi + (mid >> 32);
@@ -276,7 +283,7 @@ __device__ __forceinline__ ShardMergeBase make_merge_base(ShardPrefix prefix) {
     return {2 * prefix.base + 1, 9 * (prefix.base >> 2), prefix.base < 64};
 }
 
-// base + v 2^shift as three words, for v < 2^16 and shift < 64.
+// base + v 2^shift as three words, for shift < 64 and a sum below 2^96.
 template <u32 SHIFT>
 __device__ __forceinline__ ShardStart add_shifted(u64 base, u32 v) {
     static_assert(SHIFT < 64);
@@ -296,9 +303,10 @@ __device__ __forceinline__ ShardState seed_shard_state(ShardPrefix prefix, Shard
     st.limit.descent = make_shard_start(less, suffix);
 #if ARU_MERGE_EXITS && !ARU_WINDOW_SHIFT
     static_assert(MAXBITSINITIAL >= 2 && MAXBITSINITIAL <= 62);
-    if (suffix != 0 || !merge.small) {
-        st.limit.oee = add_shifted<MAXBITSINITIAL + 1>(merge.oee, suffix);
-        st.limit.j2 = add_shifted<MAXBITSINITIAL - 2>(merge.j2, 9 * suffix);
+    const u32 high = suffix + SHARD_HIGH;
+    if (high != 0 || !merge.small) {
+        st.limit.oee = add_shifted<MAXBITSINITIAL + 1>(merge.oee, high);
+        st.limit.j2 = add_shifted<MAXBITSINITIAL - 2>(merge.j2, 9 * high); // high < 2^28
     } else {
         st.limit.oee = st.limit.descent;
         st.limit.j2 = st.limit.descent;
@@ -494,8 +502,8 @@ __device__ __forceinline__ u32 shard_survivors(const u32* ARU_RESTRICT bv, u64 m
                                          + 4 * (upper & 0x3FFFF) + 4 * (upper >> 18)) % 9
                                       : u32(prefix.base % PREIMAGE_MOD);
     u64 index;
-    if constexpr (ARU_LOOKAHEAD_BITS <= 32) index = (u32(magic) * prefix.lo) & u32(mask);
-    else index = (magic * (u64(prefix.lo) | (u64(prefix.mid) << 32))) & mask;
+    if constexpr (ARU_LOOKAHEAD_BITS <= 32) index = (u32(magic) * prefix.lo + SHARD_HIGH) & u32(mask);
+    else index = (magic * (u64(prefix.lo) | (u64(prefix.mid) << 32)) + SHARD_HIGH) & mask;
     const u32* ARU_RESTRICT lookahead = bv + index / 32;
     const u32* ARU_RESTRICT residue = mod9 + LASTBITSTEPS * mod;
     __syncwarp(full); // every lane has read its item of the previous list
@@ -689,8 +697,8 @@ void shard72_kernel(const u32* ARU_RESTRICT flat, const u32* ARU_RESTRICT mod9,
     // The low B bits of T^62(start) + 1 are those of lo | mid << 32 (B <= 40 < 64); for
     // B <= 32, lo alone (the 32-bit form keeps the B <= 32 kernel as it was).
     u64 index;
-    if constexpr (ARU_LOOKAHEAD_BITS <= 32) index = (u32(magic) * prefix.lo) & u32(lookahead_mask(group));
-    else index = (magic * (u64(prefix.lo) | (u64(prefix.mid) << 32))) & lookahead_mask(group);
+    if constexpr (ARU_LOOKAHEAD_BITS <= 32) index = (u32(magic) * prefix.lo + SHARD_HIGH) & u32(lookahead_mask(group));
+    else index = (magic * (u64(prefix.lo) | (u64(prefix.mid) << 32)) + SHARD_HIGH) & lookahead_mask(group);
     const u32* ARU_RESTRICT lookahead = flat + lookahead_offset(group) + index / 32;
     const u32* ARU_RESTRICT residue = mod9 + LASTBITSTEPS * mod;
     u32* const cutoff_count = results + HASH_WORDS;

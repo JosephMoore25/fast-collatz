@@ -9,6 +9,7 @@
 # Memory is about 2^(B-3) bytes per wide group on the GPU and again on the host.
 # EXTRA adds nvcc flags to every build (e.g. EXTRA=-DARU_JUMP_NARROW=1).
 # CUTOFF (default 100) sets ARU_CUTOFF_BITS in the program and the reference alike.
+# COLLATZ_START (e.g. 2^73), if set, checks the window [S, S + 2^N) in both instead of [0, 2^N).
 # GPU runs go through GUARD (default: profiling-n49/scripts/guarded.sh) when it exists.
 set -u
 out=${1:?outdir}; ns=${2:?N list}; cfgs=${3:?config list}

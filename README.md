@@ -42,19 +42,29 @@ depends only on the rules, not on how the work was split.
 
 ## Large runs
 
-`hero_run.py` has one coordinator that holds the work queue and a checkpoint
-journal, and one agent per node with one binary per GPU. GPUs pull work units
-as they need them, so nodes can join or leave at any time and a run can resume
-on any number of GPUs.
+`hero_run.py` verifies upward from a start S with no end. It has one
+coordinator that holds the work queue and the checkpoint journals, and one agent
+per node with one binary per GPU. GPUs pull work units as they need them, so
+nodes can join or leave at any time and a run can resume on any number of GPUs.
+
+The run covers windows of 2^`run.bits` numbers: [S, S + 2^bits), then the next
+window, and so on. When a window's last unit is in, `RUN_DIR/verified.txt` gets
+a line with its range, hash and cutoff count and "every n < X verified". X is
+the end of the complete windows from S, so it only moves up. A stop of any kind
+(Ctrl-C, the Slurm time limit, a crash, `kill -9`) loses at most the units each
+GPU holds (1 running and `node.prefetch` = 2 queued, about a minute each), and
+running the same command again continues.
 
 Each system has a config file. [`configs/b200.ini`](configs/b200.ini) is for
 nodes of 8 B200s, and [`configs/local.ini`](configs/local.ini) for a single
 workstation GPU. The keys you will usually change:
 
 - `run.dir`: the run directory. Every node must be able to see it.
-- `run.bits`: the end point, 2^bits.
+- `run.start`: S, e.g. `2^73`, a multiple of 2^(bits-10). Fixed when the run is planned.
+- `run.bits`: the window size (70 for the B200 run: about 18 hours per window on 32 B200s).
 - `run.unit_minutes`: the size of a work unit, which is also the checkpoint step.
-- `build.*`: architecture, lookahead B, jump size K, cutoff C.
+- `build.*`: architecture, lookahead B, jump size K, cutoff C. B sets the table
+  size, 2^(B+1) bytes of GPU and of host memory per GPU: choose it to fit the GPU.
 - `node.gpus`, `node.threads`: GPUs and host threads per GPU.
 - `node.hours`: stop cleanly after this long.
 
@@ -64,8 +74,8 @@ Any key can be overridden with `--set section.key=value`.
 ./hero_run.py sweep --config my.ini     # time build variants; suggests settings for the config
 ./hero_run.py check --config my.ini     # validate that build (run refuses an unchecked one)
 ./hero_run.py run --config my.ini       # on each node; run it again to resume
-./hero_run.py status --config my.ini
-./hero_run.py finalize --config my.ini --hex cutoffs.hex
+./hero_run.py status --config my.ini    # prints X: every n < X is verified
+./hero_run.py finalize --config my.ini --window W --hex cutoffs.hex   # a window's cutoff starts, if any
 ```
 
 The first `run` plans the work, builds the binary and starts the coordinator.
@@ -73,12 +83,16 @@ Other nodes join with `run --join`. Under Slurm,
 `CONFIG=my.ini sbatch --nodes=4 tools/hero_slurm.sh` does this on every node
 and stops cleanly before the time limit. Ctrl-C finishes the units in hand and
 stops; `ctl drain` does the same for every node.
-Each node prints the run's progress and ETA every minute (`--set node.report=SECONDS`),
-and `run` ends with the session's wall time. Running `run` on a finished run
-directory only prints its result: give a new `run.dir` to start over.
+Each node prints the run's progress every minute (`--set node.report=SECONDS`),
+and `run` ends with X and the session's wall time.
 
-On an RTX 5070 Ti, `check` then `run` with `configs/local.ini` covers 2^56 in
-about 8 minutes.
+Every binary runs with `COLLATZ_START` set to its window's start, and a GPU
+restarts its binary (seconds) when its units move to the next window. A binary
+can also be run by hand on one window: `COLLATZ_START=2^73 ./c70 < case-file`
+verifies [2^73, 2^73 + 2^70).
+
+On an RTX 5070 Ti, `check` then `run` with `configs/local.ini` covers its first
+2^56 window in about 8 minutes.
 
 ## Build options
 
