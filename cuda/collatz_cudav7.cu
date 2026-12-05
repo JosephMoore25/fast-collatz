@@ -497,7 +497,22 @@ static void release_worker(PrecomputedData& w) {
 #include "stream_mode.hpp"
 #endif
 
-int main() {
+#ifdef ARU_DISTRIBUTED_WORKER
+#include "worker.hpp"
+static_assert(ARU_STREAM_CAPABLE && !ARU_HOST_ONLY,
+              "Distributed workers need GPU computation and 5- or 6-word shard records");
+#endif
+
+int main(int argc, char** argv) {
+#ifdef ARU_DISTRIBUTED_WORKER
+    if (argc > 1 && std::string(argv[1]) == "worker")
+        return run_distributed_worker(argc - 2, argv + 2, MAXBITS, stream_rules());
+#else
+    if (argc > 1 && std::string(argv[1]) == "worker") {
+        fprintf(stderr, "Build with make worker to enable distributed mode.\n");
+        return EXIT_FAILURE;
+    }
+#endif
     // More hardware queues, so kernels from many streams do not falsely serialise.
     setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
     using Clock = std::chrono::steady_clock;
