@@ -96,6 +96,13 @@ verifies [2^73, 2^73 + 2^70).
 On an RTX 5070 Ti, `check` then `run` with `configs/local.ini` covers its first
 2^56 window in about 8 minutes.
 
+## Releases
+
+The release workflow runs semantic-release on pushes to `main`. Conventional
+Commits determine the version and release notes. Use `fix:` for a patch,
+`feat:` for a minor release, or a `BREAKING CHANGE:` footer for a major release.
+The workflow creates Git tags and GitHub Releases.
+
 ## Build options
 
 Rule options change the hash. The rest only change speed.
