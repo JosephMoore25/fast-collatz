@@ -6,3 +6,10 @@ __pycache__/
 /runs/
 /sweep-*/
 /hero-bin/
+/cuda/logs/
+/cuda/checks/
+/cuda/runs/
+/cuda/sweep-*/
+/cuda/hero-bin/
+/cuda/build/
+/cuda/collatz

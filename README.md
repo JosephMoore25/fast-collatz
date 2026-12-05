@@ -8,20 +8,22 @@ with extra sieves and a faster kernel, and is tuned for the B200.
 One B200 covers 2^60 in 1.33 hours, and each extra bit costs about 1.87×.
 `hero_run.py` spreads a run over many GPUs and nodes, with checkpoints.
 
-## Quick start
+The CUDA verifier, benchmarks, and Python coordinator live in [`cuda/`](cuda/).
+Run `make` from the repository root to list build and validation targets.
 
-Run the quick-start commands from `cuda/`. You need CUDA 12.8 or later, a C++17 compiler, and Python 3.8+. The default
+## Standalone CUDA quick start
+
+You need CUDA 12.8 or later, a C++17 compiler, and Python 3.8+. The default
 tables use about 8.5 GB of GPU memory and as much host RAM.
 
 ```bash
-nvcc -std=c++17 -O3 -arch=sm_100 -DARU_MAXBITS=52 -DARU_PRUNED=1 \
-     -DARU_JUMP_NARROW=1 -DARU_SHARD_CARRY=1 -DARU_SHARD_SMEM_REG=1 -DARU_SHARD_UNROLL=4 \
-     -o collatz collatz_cudav7.cu
-echo "3 2 2 9 1 0" | COLLATZ_THREADS=8 ./collatz > cutoffs.hex
-python3 verify_cutoffs.py --bits 52 cutoffs.hex
+make cuda ARCH=sm_100 BITS=52 \
+  CUDA_FLAGS='-DARU_PRUNED=1 -DARU_JUMP_NARROW=1 -DARU_SHARD_CARRY=1 -DARU_SHARD_SMEM_REG=1 -DARU_SHARD_UNROLL=4'
+echo "3 2 2 9 1 0" | COLLATZ_THREADS=8 ./build/collatz > build/cutoffs.hex
+python3 cuda/verify_cutoffs.py --bits 52 build/cutoffs.hex
 ```
 
-Use `-arch=sm_120` for an RTX 50-series card. The run should end with
+Use `ARCH=sm_120` for an RTX 50-series card. The run should end with
 `Complete hash = 4471B1B3.` on stderr. Each stdin line is one subtree of the
 search, and `3 2 2 9 1 0` is the whole range.
 
@@ -40,7 +42,7 @@ in K-step jumps until they fall below their start or merge with a smaller
 number's path. Every checkpoint value is XORed into a 32-bit hash, so the hash
 depends only on the rules, not on how the work was split.
 
-## Large runs
+## Large runs with the Python coordinator
 
 `hero_run.py` verifies upward from a start S with no end. It has one
 coordinator that holds the work queue and the checkpoint journals, and one agent
@@ -168,10 +170,10 @@ instead of old hashes:
 
 ## Files
 
-- `collatz_cudav7.cu`: the program. The GPU kernels are in `shard72_*.cuh` and `prune_tables.cuh`.
-- `stream_mode.hpp`: the interface the launcher uses.
-- `hero_run.py`, `configs/`, `tools/hero_slurm.sh`: the launcher.
-- `tools/`, `verify_cutoffs.py`: correctness tools.
+- `cuda/collatz_cudav7.cu`: the program. The GPU kernels are in `shard72_*.cuh` and `prune_tables.cuh`.
+- `cuda/stream_mode.hpp`: the interface the launcher uses.
+- `cuda/hero_run.py`, `cuda/configs/`, `cuda/tools/hero_slurm.sh`: the launcher.
+- `cuda/tools/`, `cuda/verify_cutoffs.py`: correctness tools.
 - `benchmark-data/`: case samples, timings, chart scripts.
 
 Licensed under the GNU GPL v3.
