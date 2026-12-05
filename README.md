@@ -122,7 +122,7 @@ hosts, expose the API through an HTTPS reverse proxy workers can reach.
 
 ### SQLite quick start
 
-Build the server with Go 1.26 and use the same token for the server and workers.
+Build the server with Go 1.27.4 and use the same token for the server and workers.
 
 ```bash
 make server
