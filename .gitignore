@@ -13,3 +13,5 @@ __pycache__/
 /cuda/hero-bin/
 /cuda/build/
 /cuda/collatz
+/collatz.db*
+/.env

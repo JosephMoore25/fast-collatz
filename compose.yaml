@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: docker.io/library/postgres:17
+    environment:
+      POSTGRES_USER: collatz
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: collatz
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U collatz -d collatz"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - collatz-postgres:/var/lib/postgresql/data
+  server:
+    build:
+      context: ./server
+      dockerfile: Containerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${COLLATZ_HOST_PORT:-8080}:8080"
+    environment:
+      COLLATZ_LISTEN: 0.0.0.0:8080
+      COLLATZ_DB_DRIVER: postgres
+      COLLATZ_DB_DSN: "host=postgres user=collatz dbname=collatz sslmode=disable"
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      COLLATZ_TOKEN: ${COLLATZ_TOKEN:?set COLLATZ_TOKEN}
+      COLLATZ_RUN_ID: ${COLLATZ_RUN_ID:-local}
+      COLLATZ_RUN_START: ${COLLATZ_RUN_START:-0}
+      COLLATZ_RUN_END: ${COLLATZ_RUN_END:-536870912}
+      COLLATZ_BITS: ${COLLATZ_BITS:-28}
+      COLLATZ_RULES: ${COLLATZ_RULES:-B24/16/24-K13-M1-P81-C100}
+      COLLATZ_LEASE_TTL: ${COLLATZ_LEASE_TTL:-5m}
+volumes:
+  collatz-postgres:

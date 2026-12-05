@@ -9,7 +9,8 @@ One B200 covers 2^60 in 1.33 hours, and each extra bit costs about 1.87×.
 `hero_run.py` spreads a run over many GPUs and nodes, with checkpoints.
 
 The CUDA verifier, benchmarks, and Python coordinator live in [`cuda/`](cuda/).
-Run `make` from the repository root to list build and validation targets.
+The Go lease API lives in [`server/`](server/). Run `make` from the repository
+root to list build and validation targets.
 
 ## Standalone CUDA quick start
 
@@ -95,6 +96,96 @@ verifies [2^73, 2^73 + 2^70).
 
 On an RTX 5070 Ti, `check` then `run` with `configs/local.ini` covers its first
 2^56 window in about 8 minutes.
+
+## Distributed runs with the Go API
+
+The server issues one full `2^N` window per lease. Configure a finite interval
+using decimal endpoints. The start must be a multiple of `2^(N-10)`, and the
+interval length must be a multiple of `2^N`. The end must be below both `2^86`
+and `2^(N+18)`. Choose a start whose lower numbers have already been verified
+if you want to count the result toward a contiguous verification from zero.
+
+### PostgreSQL with Podman Compose
+
+Use a generated API token and database password.
+
+```bash
+export COLLATZ_TOKEN=$(openssl rand -hex 32)
+export POSTGRES_PASSWORD=$(openssl rand -hex 24)
+podman compose up --build -d
+```
+
+The example publishes the API on `127.0.0.1:8080` and starts a run covering two
+`2^28` leases from zero. PostgreSQL data lives in the named volume. Keep the
+database credentials when restarting with that volume. For workers on other
+hosts, expose the API through an HTTPS reverse proxy workers can reach.
+
+### SQLite quick start
+
+Build the server with Go 1.26 and use the same token for the server and workers.
+
+```bash
+make server
+export COLLATZ_TOKEN=$(openssl rand -hex 32)
+COLLATZ_RUN_END=536870912 ./build/collatz-server
+```
+
+The default is a local `collatz.db` file with a WAL. Set `COLLATZ_DB_DSN` to use
+a different SQLite file. To use an existing PostgreSQL database, set
+`COLLATZ_DB_DRIVER=postgres` and `COLLATZ_DB_DSN` to its connection string.
+The database user needs permission to create the lease tables in its schema.
+
+### Build and run a worker
+
+The worker build needs CUDA, a C++20 host compiler, libcurl development files,
+and the nlohmann JSON headers. On Fedora, the two development packages are
+`libcurl-devel` and `json-devel`. The standalone CUDA build does not need
+these packages.
+
+```bash
+make worker ARCH=sm_120 BITS=28
+COLLATZ_THREADS=4 ./build/collatz-worker worker \
+  --server http://127.0.0.1:8080 --worker-id "$HOSTNAME"
+```
+
+For one worker under Slurm, export the same `COLLATZ_TOKEN` before submitting:
+
+```bash
+sbatch --gpus=1 --cpus-per-task=4 --mem=4G --time=00:05:00 \
+  --wrap='COLLATZ_THREADS=$SLURM_CPUS_PER_TASK ./build/collatz-worker worker --server http://127.0.0.1:8080 --worker-id "$HOSTNAME-$SLURM_JOB_ID"'
+```
+
+The worker uses the first visible GPU. Give each worker a single visible GPU
+when launching multiple processes. Worker mode renews the current lease
+automatically. Failed, interrupted, or disconnected work can be reassigned
+when its lease expires.
+
+Set `COLLATZ_RUN_ID`, `COLLATZ_RUN_START`, `COLLATZ_RUN_END`, `COLLATZ_BITS`,
+and `COLLATZ_RULES` to select a different run. The default build uses
+`B24/16/24-K13-M1-P81-C100` and `BITS=28`. Match `CUDA_FLAGS` and `BITS` to
+the server's expected signature. Reusing a run ID with different bounds or
+rules is an error. `COLLATZ_LEASE_TTL` defaults to `5m`.
+
+```bash
+curl -fsS -H "Authorization: Bearer $COLLATZ_TOKEN" http://127.0.0.1:8080/v1/status
+```
+
+The status response includes the number of completed leases and the exclusive
+end of the longest contiguous completed prefix from the configured start.
+The API records the worker's hash and replays each submitted cutoff with exact
+integers. Use workers you trust to run the full interval with the configured
+build.
+
+| Endpoint | Contract |
+| --- | --- |
+| `POST /v1/leases` | Send `worker_id`, integer `bits`, and `rules`. The reply is `leased` with `token`, decimal `start` and `end`, and `ttl_ms`; `wait` with `retry_ms`; or `finished`. |
+| `POST /v1/leases/{token}/renew` | Extend an active lease and return `ttl_ms`. |
+| `PUT /v1/leases/{token}/result` | Submit an eight-digit hex `hash` and a `cutoffs` array of hex starts. Retry the same result with the same token if the response is lost. |
+| `GET /v1/status` | Read run bounds, rules, frontier, and completion counts. |
+
+`make test` exercises SQLite and the HTTP API. Set
+`COLLATZ_TEST_POSTGRES_DSN` to run the same lease lifecycle tests against
+PostgreSQL. Use `make verify-gpu` for the small GPU versus CPU reference check.
 
 ## Releases
 
