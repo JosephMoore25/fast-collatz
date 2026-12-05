@@ -10,11 +10,11 @@
 # EXTRA adds nvcc flags to every build (e.g. EXTRA=-DARU_JUMP_NARROW=1).
 # CUTOFF (default 100) sets ARU_CUTOFF_BITS in the program and the reference alike.
 # COLLATZ_START (e.g. 2^73), if set, checks the window [S, S + 2^N) in both instead of [0, 2^N).
-# GPU runs go through GUARD (default: profiling-n49/scripts/guarded.sh) when it exists.
+# GPU runs go through GUARD (default: sibling profiling-n49/scripts/guarded.sh) when it exists.
 set -u
 out=${1:?outdir}; ns=${2:?N list}; cfgs=${3:?config list}
 here=$(cd "$(dirname "$0")/.." && pwd)
-guard=${GUARD:-$here/../profiling-n49/scripts/guarded.sh}
+guard=${GUARD:-$here/../../profiling-n49/scripts/guarded.sh}
 [ -x "$guard" ] || guard=""
 export PATH=/usr/local/cuda/bin:$PATH
 arch=${ARCH:-sm_120}
@@ -33,7 +33,7 @@ for n in $ns; do for c in $cfgs; do
     IFS=: read b k m mod wide narrow <<< "$c"; wide=${wide:-16}; narrow=${narrow:-$b}
     bin="$out/c${n}_B${b}_K${k}_M${m}_mod${mod}_W${wide}_${narrow}"
     threads=256; [ "$k" -gt 0 ] && [ "$k" -le 13 ] && threads=1024
-    nvcc -std=c++17 -O3 -arch=$arch -diag-suppress 177 -DARU_MAXBITS=$n -DARU_LOOKAHEAD_BITS=$b \
+    "${NVCC:-nvcc}" -std=c++17 -O3 -arch=$arch -diag-suppress 177 -DARU_MAXBITS=$n -DARU_LOOKAHEAD_BITS=$b \
          -DARU_JUMP_BITS=$k -DARU_MERGE_EXITS=$m -DARU_PREIMAGE_MOD=$mod -DARU_THREADS=$threads \
          -DARU_LOOKAHEAD_WIDE_GROUPS=$wide -DARU_LOOKAHEAD_NARROW_BITS=$narrow \
          -DARU_FORCE_SPOTCHECK=1 -DARU_CUTOFF_BITS=$cutoff ${EXTRA:-} -o "$bin" "$here/collatz_cudav7.cu" > "$bin.build" 2>&1 &

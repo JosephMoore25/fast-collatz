@@ -8,20 +8,22 @@ with extra sieves and a faster kernel, and is tuned for the B200.
 One B200 covers 2^60 in 1.33 hours, and each extra bit costs about 1.87×.
 `hero_run.py` spreads a run over many GPUs and nodes, with checkpoints.
 
-## Quick start
+The CUDA verifier, benchmarks, and Python coordinator live in [`cuda/`](cuda/).
+Run `make` from the repository root to list build and validation targets.
+
+## Standalone CUDA quick start
 
 You need CUDA 12.8 or later, a C++17 compiler, and Python 3.8+. The default
 tables use about 8.5 GB of GPU memory and as much host RAM.
 
 ```bash
-nvcc -std=c++17 -O3 -arch=sm_100 -DARU_MAXBITS=52 -DARU_PRUNED=1 \
-     -DARU_JUMP_NARROW=1 -DARU_SHARD_CARRY=1 -DARU_SHARD_SMEM_REG=1 -DARU_SHARD_UNROLL=4 \
-     -o collatz collatz_cudav7.cu
-echo "3 2 2 9 1 0" | COLLATZ_THREADS=8 ./collatz > cutoffs.hex
-python3 verify_cutoffs.py --bits 52 cutoffs.hex
+make cuda ARCH=sm_100 BITS=52 \
+  CUDA_FLAGS='-DARU_PRUNED=1 -DARU_JUMP_NARROW=1 -DARU_SHARD_CARRY=1 -DARU_SHARD_SMEM_REG=1 -DARU_SHARD_UNROLL=4'
+echo "3 2 2 9 1 0" | COLLATZ_THREADS=8 ./build/collatz > build/cutoffs.hex
+python3 cuda/verify_cutoffs.py --bits 52 build/cutoffs.hex
 ```
 
-Use `-arch=sm_120` for an RTX 50-series card. The run should end with
+Use `ARCH=sm_120` for an RTX 50-series card. The run should end with
 `Complete hash = 4471B1B3.` on stderr. Each stdin line is one subtree of the
 search, and `3 2 2 9 1 0` is the whole range.
 
@@ -40,7 +42,7 @@ in K-step jumps until they fall below their start or merge with a smaller
 number's path. Every checkpoint value is XORed into a 32-bit hash, so the hash
 depends only on the rules, not on how the work was split.
 
-## Large runs
+## Large runs with the Python coordinator
 
 `hero_run.py` verifies upward from a start S with no end. It has one
 coordinator that holds the work queue and the checkpoint journals, and one agent
@@ -55,8 +57,8 @@ the end of the complete windows from S, so it only moves up. A stop of any kind
 GPU holds (1 running and `node.prefetch` = 2 queued, about a minute each), and
 running the same command again continues.
 
-Each system has a config file. [`configs/b200.ini`](configs/b200.ini) is for
-nodes of 8 B200s, and [`configs/local.ini`](configs/local.ini) for a single
+Each system has a config file. [`configs/b200.ini`](cuda/configs/b200.ini) is for
+nodes of 8 B200s, and [`configs/local.ini`](cuda/configs/local.ini) for a single
 workstation GPU. The keys you will usually change:
 
 - `run.dir`: the run directory. Every node must be able to see it.
@@ -71,16 +73,16 @@ workstation GPU. The keys you will usually change:
 Any key can be overridden with `--set section.key=value`.
 
 ```bash
-./hero_run.py sweep --config my.ini     # time build variants; suggests settings for the config
-./hero_run.py check --config my.ini     # validate that build (run refuses an unchecked one)
-./hero_run.py run --config my.ini       # on each node; run it again to resume
-./hero_run.py status --config my.ini    # prints X: every n < X is verified
-./hero_run.py finalize --config my.ini --window W --hex cutoffs.hex   # a window's cutoff starts, if any
+./cuda/hero_run.py sweep --config my.ini     # time build variants; suggests settings for the config
+./cuda/hero_run.py check --config my.ini     # validate that build (run refuses an unchecked one)
+./cuda/hero_run.py run --config my.ini       # on each node; run it again to resume
+./cuda/hero_run.py status --config my.ini    # prints X: every n < X is verified
+./cuda/hero_run.py finalize --config my.ini --window W --hex cutoffs.hex   # a window's cutoff starts, if any
 ```
 
 The first `run` plans the work, builds the binary and starts the coordinator.
 Other nodes join with `run --join`. Under Slurm,
-`CONFIG=my.ini sbatch --nodes=4 tools/hero_slurm.sh` does this on every node
+`CONFIG=my.ini sbatch --nodes=4 cuda/tools/hero_slurm.sh` does this on every node
 and stops cleanly before the time limit. Ctrl-C finishes the units in hand and
 stops; `ctl drain` does the same for every node.
 Each node prints the run's progress every minute (`--set node.report=SECONDS`),
@@ -93,6 +95,13 @@ verifies [2^73, 2^73 + 2^70).
 
 On an RTX 5070 Ti, `check` then `run` with `configs/local.ini` covers its first
 2^56 window in about 8 minutes.
+
+## Releases
+
+The release workflow runs semantic-release on pushes to `main`. Conventional
+Commits determine the version and release notes. Use `fix:` for a patch,
+`feat:` for a minor release, or a `BREAKING CHANGE:` footer for a major release.
+The workflow creates Git tags and GitHub Releases.
 
 ## Build options
 
@@ -136,16 +145,16 @@ hash.
 
 ## Performance
 
-![Time against N on one B200](benchmark-data/b200.svg)
+![Time against N on one B200](cuda/benchmark-data/b200.svg)
 
 On a B200, pruning halves the time from N=53 up. Below N=49, the pruned build's
 4 s setup dominates. These runs predate the fast kernel.
 
-![Cost per number checked on an RTX 5070 Ti](scaling.svg)
+![Cost per number checked on an RTX 5070 Ti](cuda/scaling.svg)
 
 On an RTX 5070 Ti, the fast kernel adds 1.3× on top of pruning. N=52 takes
 38 s, against 446 s for the original program. Raw timings are in
-[`benchmark-data/`](benchmark-data/).
+[`benchmark-data/`](cuda/benchmark-data/).
 
 With `ARU_WINDOW_SHIFT=7`, the same N=52 quick-start workload on an RTX 5070 Ti
 took 34.73 s versus 37.99 s with the flag off, including setup (medians of three runs,
@@ -157,21 +166,21 @@ the same two cutoff starts.
 The pruned rules change the hash, so they are checked against references
 instead of old hashes:
 
-- [`tools/ref_check.cpp`](tools/ref_check.cpp) shares no code with the program.
+- [`tools/ref_check.cpp`](cuda/tools/ref_check.cpp) shares no code with the program.
   It steps every start below 2^N with plain 128-bit arithmetic and must give
   the same hash and cutoff starts. `hero_run.py check` and
-  [`tools/validate_small.sh`](tools/validate_small.sh) run it.
+  [`tools/validate_small.sh`](cuda/tools/validate_small.sh) run it.
 - `-DARU_FORCE_SPOTCHECK=1` replays whole GPU batches on the CPU.
-- [`verify_cutoffs.py`](verify_cutoffs.py) replays the cutoff starts with exact
-  integers. [`tools/audit_cutoffs.py`](tools/audit_cutoffs.py) explains any
+- [`verify_cutoffs.py`](cuda/verify_cutoffs.py) replays the cutoff starts with exact
+  integers. [`tools/audit_cutoffs.py`](cuda/tools/audit_cutoffs.py) explains any
   difference between two cutoff lists.
 
 ## Files
 
-- `collatz_cudav7.cu`: the program. The GPU kernels are in `shard72_*.cuh` and `prune_tables.cuh`.
-- `stream_mode.hpp`: the interface the launcher uses.
-- `hero_run.py`, `configs/`, `tools/hero_slurm.sh`: the launcher.
-- `tools/`, `verify_cutoffs.py`: correctness tools.
+- `cuda/collatz_cudav7.cu`: the program. The GPU kernels are in `shard72_*.cuh` and `prune_tables.cuh`.
+- `cuda/stream_mode.hpp`: the interface the launcher uses.
+- `cuda/hero_run.py`, `cuda/configs/`, `cuda/tools/hero_slurm.sh`: the launcher.
+- `cuda/tools/`, `cuda/verify_cutoffs.py`: correctness tools.
 - `benchmark-data/`: case samples, timings, chart scripts.
 
 Licensed under the GNU GPL v3.
