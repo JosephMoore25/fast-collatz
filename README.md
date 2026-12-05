@@ -23,11 +23,10 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 Open `http://127.0.0.1:8080/docs` for Swagger UI or fetch `/openapi.yaml` for
 the generated OpenAPI specification. Huma generates both from the typed routes
-registered on Chi. The Swagger UI page loads its assets from unpkg.
+registered on Go’s standard HTTP router. The Swagger UI page loads its assets from unpkg.
 
-Use `-addr` to change the listen address. Chi provides request IDs and panic
-recovery for every route. Future OAuth middleware can be applied to protected
-operations as a group while keeping the health endpoint public.
+Use `-addr` to change the listen address. Apply OAuth middleware to a
+protected handler or Huma operation group to keep the health endpoint public.
 
 ## Standalone CUDA quick start
 
