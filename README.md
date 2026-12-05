@@ -11,6 +11,24 @@ One B200 covers 2^60 in 1.33 hours, and each extra bit costs about 1.87×.
 The CUDA verifier, benchmarks, and Python coordinator live in [`cuda/`](cuda/).
 Run `make` from the repository root to list build and validation targets.
 
+## Go API starter
+
+Build and run the HTTP/1.1 server locally with Go 1.27.4 or later.
+
+```bash
+make server
+./build/collatz-server
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+Open `http://127.0.0.1:8080/docs` for Swagger UI or fetch `/openapi.yaml` for
+the generated OpenAPI specification. Huma generates both from the typed routes
+registered on Chi. The Swagger UI page loads its assets from unpkg.
+
+Use `-addr` to change the listen address. Chi provides request IDs and panic
+recovery for every route. Future OAuth middleware can be applied to protected
+operations as a group while keeping the health endpoint public.
+
 ## Standalone CUDA quick start
 
 You need CUDA 12.8 or later, a C++17 compiler, and Python 3.8+. The default
