@@ -32,8 +32,8 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
-      - name: Lint PostgreSQL SQL
-        run: npx --yes squawk-cli@2.74.0 server/db/*.sql
+      - name: Lint PostgreSQL migrations
+        run: npx --yes squawk-cli@2.74.0 --assume-in-transaction server/db/migrations/*.sql
 
   postgres-integration:
     runs-on: ubuntu-latest
@@ -57,10 +57,16 @@ jobs:
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
-      - name: Apply PostgreSQL schema
+      - name: Install Goose
+        run: >-
+          GOBIN="$RUNNER_TEMP" go install
+          -tags='no_clickhouse no_libsql no_mssql no_mysql no_sqlite3 no_vertica no_ydb'
+          github.com/pressly/goose/v3/cmd/goose@v3.30.2
+      - name: Apply PostgreSQL migrations
         env:
-          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
-        run: docker exec -i "$POSTGRES_CONTAINER" psql -U collatz -d collatz -v ON_ERROR_STOP=1 < server/db/init.sql
+          GOOSE_DRIVER: postgres
+          GOOSE_DBSTRING: postgresql://collatz:collatz-test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/collatz?sslmode=disable
+        run: '"$RUNNER_TEMP/goose" -dir server/db/migrations up'
       - name: Check server health with PostgreSQL
         working-directory: server
         shell: bash

@@ -40,14 +40,25 @@ file, the server defaults to `127.0.0.1:8080`.
 Set `DB_URL` to enable PostgreSQL. The server opens the pool and checks the
 connection before accepting HTTP requests. It runs without a database when
 the URL is empty. Prefer supplying credentials through the environment.
-For an existing PostgreSQL database, an operator can initialize the empty
-`collatz` schema with `psql "$DB_URL" -v ON_ERROR_STOP=1 -f server/db/init.sql`.
+### PostgreSQL migrations
 
-Server CI builds the Go code, runs unit tests, and lints `server/db/*.sql`
-with Squawk on pull requests and pushes to `main`. A separate PostgreSQL
-integration job applies `server/db/init.sql`, starts the server with
-`DB_URL`, and checks `/healthz`. Run the build and unit tests from `server/`
-with `go build ./...` and `go test ./...`; they require no PostgreSQL service.
+Run Goose before starting the server against a new or existing database.
+Migration files live in `server/db/migrations/`. Add a new numbered file for
+each schema change and leave applied migrations intact.
+
+```bash
+go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
+GOOSE_DRIVER=postgres GOOSE_DBSTRING="$DB_URL" goose -dir server/db/migrations up
+```
+
+The first migration creates the `collatz` schema. It can also be applied to a
+database initialized with the old schema script.
+
+Server CI builds the Go code, runs unit tests, and lints PostgreSQL migrations
+with Squawk on pull requests and pushes to `main`. The integration job runs
+`goose up`, starts the server with `DB_URL`, and checks `/healthz`. Run the
+build and unit tests from `server/` with `go build ./...` and `go test ./...`;
+they require no PostgreSQL service.
 
 ## Standalone CUDA quick start
 
