@@ -10,7 +10,10 @@ static_assert(THREEPOWEROFFSET <= 40 && ARU_THREADS % 32 == 0);
 // prefix records depend only on the low MAXBITSINITIAL bits, so only the suffix moves:
 // the seed, the limits and the lookahead index here; the preimage sieve's rows are built
 // for the window on the host (row r is for bases = r mod PREIMAGE_MOD).
-__constant__ u32 SHARD_HIGH;
+__constant__ StartHigh SHARD_HIGH; // u32, or u128 when ARU_WIDE (h < 2^96 then, see read_start)
+static_assert(!ARU_WIDE || !ARU_WINDOW_SHIFT, "ARU_WIDE: window_exit is written for four words");
+// The low 64 bits of SHARD_HIGH (the lookahead index only needs h mod 2^B, B <= 40).
+__device__ __forceinline__ u64 shard_high64() { return u64(SHARD_HIGH); }
 
 struct ShardRoot {
     u64 base;
@@ -24,6 +27,9 @@ struct ShardPrefix {
 
 struct ShardStart {
     u32 lo, mid, hi;
+#if ARU_WIDE
+    u32 top;    // a start (or a limit 2s + 1, 9 floor(s/4)) is below 2^(118 + 1.2) < 2^128
+#endif
 };
 
 __host__ __device__ inline ShardPrefix decode_shard_prefix(const u32* words, ShardRoot root) {
@@ -61,11 +67,37 @@ struct ShardSegments {
 __constant__ u64 SHARD_GROUP_MAGIC[16];
 __constant__ uint3 SHARD_GROUP_POWER[16];
 
+#if ARU_WIDE
+// The wide state: WIDE_WORDS 32-bit words (ARU_WIDE_BITS = 160 or 192), the four of the
+// normal build and WIDE_EXT more above bit 128.
+constexpr u32 WIDE_WORDS = ARU_WIDE_BITS / 32;
+constexpr u32 WIDE_EXT = WIDE_WORDS - 4;
+static_assert(WIDE_WORDS == 5 || WIDE_WORDS == 6);
+#endif
+
 // The trajectory holds n itself, though the prefix records hold n + 1 (see
 // shard_minus_one).
 struct ShardTrajectory {
     u32 lo, mid, hi, top;
+#if ARU_WIDE
+    u32 ext[WIDE_EXT]; // bits 128 and up, little-endian (the bound is in collatz_cudav7.cu)
+#endif
 };
+
+#if ARU_WIDE
+// The words of n as an array, and back. With constant indices and full unrolling these
+// stay in registers.
+__device__ __forceinline__ void wide_get(const ShardTrajectory& n, u32 (&v)[WIDE_WORDS]) {
+    v[0] = n.lo; v[1] = n.mid; v[2] = n.hi; v[3] = n.top;
+#pragma unroll
+    for (u32 i = 0; i < WIDE_EXT; ++i) v[4 + i] = n.ext[i];
+}
+__device__ __forceinline__ void wide_set(ShardTrajectory& n, const u32 (&v)[WIDE_WORDS]) {
+    n.lo = v[0]; n.mid = v[1]; n.hi = v[2]; n.top = v[3];
+#pragma unroll
+    for (u32 i = 0; i < WIDE_EXT; ++i) n.ext[i] = v[4 + i];
+}
+#endif
 
 #ifndef ARU_SHARD_POW3
 #define ARU_SHARD_POW3 1 // 0: constant memory, 1: shared memory
@@ -104,11 +136,19 @@ __device__ __forceinline__ u32 shard_ctz(u32 x) { // x != 0
 #endif
 }
 
+#if ARU_WIDE
+// start = base + h 2^D with h = suffix + SHARD_HIGH < 2^(118 - D), so start < 2^118.
+__device__ __forceinline__ ShardStart make_shard_start(ShardPrefix prefix, u32 suffix) {
+    const u128 s = u128(prefix.base) + ((u128(suffix) + SHARD_HIGH) << MAXBITSINITIAL);
+    return {u32(s), u32(s >> 32), u32(s >> 64), u32(s >> 96)};
+}
+#else
 __device__ __forceinline__ ShardStart make_shard_start(ShardPrefix prefix, u32 suffix) {
     const u32 h = suffix + SHARD_HIGH; // < 2^28 (checked on the host)
     const u64 low = prefix.base | (u64(h) << MAXBITSINITIAL);
     return {u32(low), u32(low >> 32), u32(u64(h) >> (64 - MAXBITSINITIAL))};
 }
+#endif
 
 // The kernel works on n, while records hold n + 1 and the descent test stops
 // at n + 1 < start. shard_minus_one turns a prefix into one that gives n and
@@ -121,6 +161,32 @@ __device__ __forceinline__ ShardPrefix shard_minus_one(ShardPrefix p) {
     return {p.base - 1, p.lo - 1, p.mid - borrow_mid, p.hi - borrow_hi};
 }
 
+#if ARU_WIDE
+// h 3^f + p for h = a + SHARD_HIGH < 2^(118 - M) (three words, M >= 22), 3^f in three words
+// and p < 2^96. A GPU group has f <= THREEPOWEROFFSET + 15 <= 0.631 M + 16, so
+// h 3^f < 2^(118 - M + 1.585 (0.631 M + 16)) < 2^144: five words, and the product is exact.
+// (In a 192-bit build the sixth word stays 0.)
+__device__ __forceinline__ ShardTrajectory seed_shard_trajectory(ShardPrefix p, u32 a, uint3 power) {
+    const u128 h = u128(a) + SHARD_HIGH;
+    const u32 x[3] = {u32(h), u32(h >> 32), u32(h >> 64)}, y[3] = {power.x, power.y, power.z};
+    u32 r[WIDE_WORDS] = {p.lo, p.mid, p.hi};
+#pragma unroll
+    for (u32 i = 0; i < 3; ++i) { // r += x[i] y 2^(32 i); each t <= (2^32-1)^2 + 2 (2^32-1) < 2^64
+        u64 carry = 0;
+#pragma unroll
+        for (u32 j = 0; j < 3; ++j) {
+            const u64 t = u64(x[i]) * y[j] + r[i + j] + carry;
+            r[i + j] = u32(t);
+            carry = t >> 32;
+        }
+#pragma unroll
+        for (u32 k = i + 3; k < 5; ++k) { const u64 t = u64(r[k]) + carry; r[k] = u32(t); carry = t >> 32; }
+    }
+    ShardTrajectory n;
+    wide_set(n, r);
+    return n;
+}
+#else
 __device__ __forceinline__ ShardTrajectory seed_shard_trajectory(ShardPrefix p, u32 a, uint3 power) {
     a += SHARD_HIGH;
     const u64 lo = u64(a) * power.x + p.lo;
@@ -128,6 +194,7 @@ __device__ __forceinline__ ShardTrajectory seed_shard_trajectory(ShardPrefix p, 
     const u64 hi = u64(a) * power.z + p.hi + (mid >> 32);
     return {u32(lo), u32(mid), u32(hi), u32(hi >> 32)};
 }
+#endif
 
 __device__ __noinline__ void record_shard_cutoff(ShardStart start, u32* count,
                                                ShardStart* output, u32 capacity) {
@@ -135,6 +202,113 @@ __device__ __noinline__ void record_shard_cutoff(ShardStart start, u32* count,
     if (index < capacity) output[index] = start;
 }
 
+#if ARU_WIDE
+// n < limit. limit has four words (a start, or 2s + 1, 9 floor(s/4), all below 2^128), so
+// n is below it exactly when every word of n from bit 128 up is zero and the four-word
+// n - limit borrows.
+__device__ __forceinline__ bool shard_less(const ShardTrajectory& n, ShardStart limit) {
+    u32 high = 0;
+#pragma unroll
+    for (u32 i = 0; i < WIDE_EXT; ++i) high |= n.ext[i];
+    u32 borrow;
+    asm("{\n\t.reg .u32 t;\n\t"
+        "sub.cc.u32 t, %1, %5;\n\t"
+        "subc.cc.u32 t, %2, %6;\n\t"
+        "subc.cc.u32 t, %3, %7;\n\t"
+        "subc.cc.u32 t, %4, %8;\n\t"
+        "subc.u32 %0, 0, 0;\n\t}"
+        : "=r"(borrow)
+        : "r"(n.lo), "r"(n.mid), "r"(n.hi), "r"(n.top),
+          "r"(limit.lo), "r"(limit.mid), "r"(limit.hi), "r"(limit.top));
+    return (high == 0) & (borrow != 0);
+}
+
+// n < 2^G for 64 < G < 32 WIDE_WORDS: every bit from G up is zero, i.e. the word holding
+// bit G shifted right by G mod 32 (the whole word when G is a multiple of 32), and every
+// word above it. (Each word is tested whole: a funnel shift sees only 32 bits, and
+// __funnelshift_r masks its shift to 5 bits.)
+template <u32 G>
+__device__ __forceinline__ bool shard_below(const ShardTrajectory& n) {
+    static_assert(G > 64 && G < 32 * WIDE_WORDS);
+    u32 v[WIDE_WORDS];
+    wide_get(n, v);
+    u32 above = v[G / 32] >> (G % 32);
+#pragma unroll
+    for (u32 i = G / 32 + 1; i < WIDE_WORDS; ++i) above |= v[i];
+    return above == 0;
+}
+
+// n + 1 >= 2^CUTOFFPOWER, i.e. n >= 2^C - 1: some bit from C up is set, or none is and the
+// low C bits are all ones. Q = C / 32 is the word holding bit C, R = C mod 32 its place.
+__device__ __forceinline__ bool shard_cutoff(const ShardTrajectory& n) {
+    constexpr u32 Q = CUTOFFPOWER / 32, R = CUTOFFPOWER % 32;
+    static_assert(Q < WIDE_WORDS);
+    u32 v[WIDE_WORDS];
+    wide_get(n, v);
+    u32 above = v[Q] >> R;
+#pragma unroll
+    for (u32 i = Q + 1; i < WIDE_WORDS; ++i) above |= v[i];
+    u32 ones = ~0u;
+#pragma unroll
+    for (u32 i = 0; i < Q; ++i) ones &= v[i];
+    constexpr u32 mask = (1u << R) - 1; // the low R bits of word Q (none when R = 0)
+    return above != 0 || (ones == ~0u && (v[Q] & mask) == mask);
+}
+
+// One run of odd steps, then one run of even steps, on all WIDE_WORDS words. CHECK tests for
+// the cutoff. Before the run n < 2^C (a value entering step 3 is below 2^154, and every
+// later state that reaches a pair passed the cutoff test or came from a jump below the
+// guard), and one run multiplies by at most (3/2)^8 < 2^4.7, so with C <= 32 WIDE_WORDS - 5
+// the run stays inside the words.
+template <bool CHECK>
+__device__ __forceinline__ void shard_pair(ShardTrajectory& n, u32& cutoff, u32* steps = nullptr) {
+    constexpr u32 W = WIDE_WORDS;
+    const u32 a = shard_ctz(~n.lo | (1u << 8));
+    const u32 m = shard_three_power(a);
+    u32 v[W];
+    wide_get(n, v);
+    u32 x[W];
+#pragma unroll
+    for (u32 i = 0; i + 1 < W; ++i) x[i] = __funnelshift_r(v[i], v[i + 1], a);
+    x[W - 1] = v[W - 1] >> a;
+    u64 t = u64(x[0]) * m + (m - 1);
+    v[0] = u32(t);
+#pragma unroll
+    for (u32 i = 1; i + 1 < W; ++i) { t = u64(x[i]) * m + (t >> 32); v[i] = u32(t); }
+    v[W - 1] = x[W - 1] * m + u32(t >> 32);
+    wide_set(n, v);
+    if (CHECK && shard_cutoff(n)) {
+        cutoff = 1;
+        n = {1};
+    }
+    const u32 b = shard_ctz(n.lo | (1u << 31));
+    wide_get(n, v);
+#pragma unroll
+    for (u32 i = 0; i + 1 < W; ++i) v[i] = __funnelshift_r(v[i], v[i + 1], b);
+    v[W - 1] >>= b;
+    wide_set(n, v);
+    if (steps) *steps += a + b;
+}
+
+// A K-step jump on the low WORDS words: n = 3^f (n >> K) + c, with m = 3^f. The caller's
+// guard keeps the words above WORDS zero before and after.
+template <u32 WORDS>
+__device__ __forceinline__ void wide_jump(ShardTrajectory& n, u32 m, u32 c) {
+    static_assert(WORDS >= 4 && WORDS <= WIDE_WORDS);
+    u32 v[WIDE_WORDS];
+    wide_get(n, v);
+    u32 x[WORDS];
+#pragma unroll
+    for (u32 i = 0; i + 1 < WORDS; ++i) x[i] = __funnelshift_r(v[i], v[i + 1], JUMP_K);
+    x[WORDS - 1] = v[WORDS - 1] >> JUMP_K;
+    u64 t = u64(x[0]) * m + c;
+    v[0] = u32(t);
+#pragma unroll
+    for (u32 i = 1; i + 1 < WORDS; ++i) { t = u64(x[i]) * m + (t >> 32); v[i] = u32(t); }
+    v[WORDS - 1] = x[WORDS - 1] * m + u32(t >> 32);
+    wide_set(n, v);
+}
+#else
 // n < limit, as the borrow out of the four-word n - limit.
 __device__ __forceinline__ bool shard_less(const ShardTrajectory& n, ShardStart limit) {
     u32 borrow;
@@ -150,18 +324,22 @@ __device__ __forceinline__ bool shard_less(const ShardTrajectory& n, ShardStart 
     return borrow != 0;
 }
 
-// n < 2^G for 64 < G < 128. __funnelshift_r masks its shift to 5 bits, so above 96 bits
-// test the top word alone.
+// n < 2^G for 64 < G < 128: every bit from G up is zero. (An earlier form,
+// __funnelshift_r(n.hi, n.top, G - 64) == 0, tested only bits G..G+31, and at G = 96 the
+// funnel shift's 5-bit mask made it test n.hi alone. The bit-vector model check in the
+// 2026-12-06 follow-up found both: with ARU_JUMP_NARROW=1 and C >= 121 a state in
+// [2^120, 2^123) with bits 88..119 zero passed the narrow guard, and the 3-word jump then
+// dropped its top word.)
 template <u32 G>
 __device__ __forceinline__ bool shard_below(const ShardTrajectory& n) {
     static_assert(G > 64 && G < 128);
-    if constexpr (G <= 96) return __funnelshift_r(n.hi, n.top, G - 64) == 0;
+    if constexpr (G < 96) return (n.top | (n.hi >> (G - 64))) == 0;
     else return (n.top >> (G - 96)) == 0;
 }
 
 // One run of odd steps, then one run of even steps. CHECK tests for the cutoff.
 template <bool CHECK>
-__device__ __forceinline__ void shard_pair(ShardTrajectory& n, u32& cutoff) {
+__device__ __forceinline__ void shard_pair(ShardTrajectory& n, u32& cutoff, u32* steps = nullptr) {
     // a odd steps, a = trailing ones of n, at most 8. With n + 1 = 2^a k they
     // give 3^a k - 1 = 3^a (n >> a) + 3^a - 1, because the low a bits of n are ones.
     const u32 a = shard_ctz(~n.lo | (1u << 8));
@@ -189,11 +367,21 @@ __device__ __forceinline__ void shard_pair(ShardTrajectory& n, u32& cutoff) {
     n.mid = __funnelshift_r(n.mid, n.hi, b);
     n.hi = __funnelshift_r(n.hi, n.top, b);
     n.top >>= b;
+    if (steps) *steps += a + b;
 }
 
+#endif // ARU_WIDE
+
+// Mixes n + 1 mod 2^64 into the hash (collatz_cudav7.cu, Hash): its low word is the
+// original 32-bit hash's n.lo + 1.
+__device__ __forceinline__ void shard_mix(Hash& hash, const ShardTrajectory& n) {
+    hash ^= ((u64(n.mid) << 32) | n.lo) + 1;
+}
+
+#if !ARU_WIDE // (the wide build needs jumps)
 // Two pairs, then mix n + 1 into the hash and test for descent.
 __device__ __forceinline__ bool shard_checkpoint(ShardTrajectory& n, ShardStart limit,
-                                               u32& hash, u32& cutoff) {
+                                               Hash& hash, u32& cutoff) {
     // Each pair multiplies n + 1 by at most (3/2)^8 before its even steps, so
     // from n < 2^(C-10) two pairs stay below the cutoff: 657 * 2^(C-10) < 2^C.
     static_assert(U32LARGENUMBERCUTOFF == 1u << (CUTOFFPOWER - 96));
@@ -204,9 +392,10 @@ __device__ __forceinline__ bool shard_checkpoint(ShardTrajectory& n, ShardStart 
         shard_pair<true>(n, cutoff);
         shard_pair<true>(n, cutoff);
     }
-    hash ^= n.lo + 1;
+    shard_mix(hash, n);
     return shard_less(n, limit);
 }
+#endif
 
 #ifndef ARU_JUMP_WIDE
 // 1: the shared-memory table holds {entry, 3^f} pairs (8 bytes), so one 64-bit load gives
@@ -231,6 +420,9 @@ struct ShardState {
     ShardTrajectory n;
     JumpSlot e;         // the table slot for the low K bits of n
     ShardLimits limit;
+#if ARU_CERTIFY
+    u32 steps;          // T steps since the seed (certify.hpp), if ARU_CERTIFY_STEPS
+#endif
 };
 
 // Words of dynamic shared memory before the jump table: 3^0..3^15 when ARU_SHARD_SMEM_REG.
@@ -301,13 +493,27 @@ __device__ __forceinline__ ShardState seed_shard_state(ShardPrefix prefix, Shard
     st.n = seed_shard_trajectory(less, suffix, power);
     st.e = shard_jump_entry(jt, st.n.lo);
     st.limit.descent = make_shard_start(less, suffix);
+#if ARU_CERTIFY
+    st.steps = 0;
+#endif
 #if ARU_MERGE_EXITS && !ARU_WINDOW_SHIFT
     static_assert(MAXBITSINITIAL >= 2 && MAXBITSINITIAL <= 62);
+#if ARU_WIDE
+    // 2 s + 1 and 9 floor(s/4) for s = base + h 2^D, h < 2^(118 - D): below 2^120 (u128).
+    const u128 high = u128(suffix) + SHARD_HIGH;
+    if (high != 0 || !merge.small) {
+        const u128 oee = u128(merge.oee) + (high << (MAXBITSINITIAL + 1));
+        const u128 j2 = u128(merge.j2) + ((9 * high) << (MAXBITSINITIAL - 2));
+        st.limit.oee = {u32(oee), u32(oee >> 32), u32(oee >> 64), u32(oee >> 96)};
+        st.limit.j2 = {u32(j2), u32(j2 >> 32), u32(j2 >> 64), u32(j2 >> 96)};
+    } else {
+#else
     const u32 high = suffix + SHARD_HIGH;
     if (high != 0 || !merge.small) {
         st.limit.oee = add_shifted<MAXBITSINITIAL + 1>(merge.oee, high);
         st.limit.j2 = add_shifted<MAXBITSINITIAL - 2>(merge.j2, 9 * high); // high < 2^28
     } else {
+#endif
         st.limit.oee = st.limit.descent;
         st.limit.j2 = st.limit.descent;
     }
@@ -332,6 +538,12 @@ __host__ __device__ constexpr u32 jump_narrow_bits() {
 }
 constexpr u32 JUMP_NARROW_BITS = jump_narrow_bits(); // 88 at K = 13, 87 at K = 14 and 15
 static_assert(JUMP_NARROW_BITS > 64 && JUMP_NARROW_BITS <= JUMP_GUARD_BITS);
+#if ARU_WIDE
+// The same bound with four words: from n < 2^JUMP_FOUR_BITS the jump's result is below
+// 2^128 (120 at K = 13), so the words above bit 128 are 0 before and after. Above it, up
+// to the guard (CUTOFFPOWER - 10 <= 32 WIDE_WORDS - 15), the jump takes every word.
+constexpr u32 JUMP_FOUR_BITS = JUMP_NARROW_BITS + 32 < JUMP_GUARD_BITS ? JUMP_NARROW_BITS + 32 : JUMP_GUARD_BITS;
+#endif
 
 // n < limit for n < 2^96 (top word 0): the borrow out of the three-word n - limit.
 __device__ __forceinline__ bool shard_less3(const ShardTrajectory& n, ShardStart limit) {
@@ -365,7 +577,7 @@ __device__ __forceinline__ bool window_exit(const ShardTrajectory& n, ShardStart
 
 // One round: a K-step jump, or two odd/even pairs (with the cutoff test) from
 // n >= 2^JUMP_GUARD_BITS. Then mix n + 1 into the hash and test for an exit.
-__device__ __forceinline__ bool shard_step(ShardState& st, const JumpSlot* jt, u32& hash, u32& cutoff) {
+__device__ __forceinline__ bool shard_step(ShardState& st, const JumpSlot* jt, Hash& hash, u32& cutoff) {
     ShardTrajectory& n = st.n;
     ShardStart limit = st.limit.descent;
 #if ARU_JUMP_NARROW
@@ -382,10 +594,13 @@ __device__ __forceinline__ bool shard_step(ShardState& st, const JumpSlot* jt, u
         n.mid = u32(mid);
         n.hi = x2 * m + u32(mid >> 32);
         const JumpSlot next = shard_jump_entry(jt, n.lo);
+#if ARU_CERTIFY && ARU_CERTIFY_STEPS
+        st.steps += JUMP_K;
+#endif
 #if ARU_WINDOW_SHIFT
         const JumpSlot current = st.e;
         st.e = next;
-        hash ^= n.lo + 1;
+        shard_mix(hash, n);
         return window_exit<true>(n, limit, current, next);
 #else
 #if ARU_MERGE_EXITS
@@ -393,12 +608,20 @@ __device__ __forceinline__ bool shard_step(ShardState& st, const JumpSlot* jt, u
         if (slot_entry(st.e) & JUMP_J2) limit = st.limit.j2;
 #endif
         st.e = next;
-        hash ^= n.lo + 1;
+        shard_mix(hash, n);
+#if ARU_WIDE
+        return limit.top != 0 || shard_less3(n, limit); // n < 2^96 here
+#else
         return shard_less3(n, limit);
+#endif
 #endif
     }
 #endif
+#if ARU_WIDE
+    if (shard_below<JUMP_FOUR_BITS>(n)) {
+#else
     if (shard_below<JUMP_GUARD_BITS>(n)) {
+#endif
         const u32 m = slot_power(st.e, jt);
         const u32 c = jump_value(slot_entry(st.e));
         const u32 x0 = __funnelshift_r(n.lo, n.mid, JUMP_K);
@@ -408,12 +631,19 @@ __device__ __forceinline__ bool shard_step(ShardState& st, const JumpSlot* jt, u
         const u64 lo = u64(x0) * m + c;
         const u64 mid = u64(x1) * m + (lo >> 32);
         const u64 hi = u64(x2) * m + (mid >> 32);
+#if ARU_WIDE
+        n = {u32(lo), u32(mid), u32(hi), x3 * m + u32(hi >> 32)}; // n < 2^128 (JUMP_FOUR_BITS): ext stays 0
+#else
         n = {u32(lo), u32(mid), u32(hi), x3 * m + u32(hi >> 32)};
+#endif
         const JumpSlot next = shard_jump_entry(jt, n.lo);
+#if ARU_CERTIFY && ARU_CERTIFY_STEPS
+        st.steps += JUMP_K;
+#endif
 #if ARU_WINDOW_SHIFT
         const JumpSlot current = st.e;
         st.e = next;
-        hash ^= n.lo + 1;
+        shard_mix(hash, n);
         return window_exit<false>(n, limit, current, next);
 #else
 #if ARU_MERGE_EXITS
@@ -422,12 +652,32 @@ __device__ __forceinline__ bool shard_step(ShardState& st, const JumpSlot* jt, u
 #endif
         st.e = next;
 #endif
+#if ARU_WIDE
+    } else if (JUMP_GUARD_BITS > JUMP_FOUR_BITS && shard_below<JUMP_GUARD_BITS>(n)) {
+        // From n < 2^G, G = JUMP_GUARD_BITS <= 32 WIDE_WORDS - 15: 3^f h + T^K(r) <= 3^K
+        // (2^(G-K) + 1) - 1 < 2^(G + 9) (K <= 15, 3^15 < 2^23.8), inside every word.
+        wide_jump<WIDE_WORDS>(n, slot_power(st.e, jt), jump_value(slot_entry(st.e)));
+        const JumpSlot next = shard_jump_entry(jt, n.lo);
+#if ARU_CERTIFY && ARU_CERTIFY_STEPS
+        st.steps += JUMP_K;
+#endif
+#if ARU_MERGE_EXITS
+        if (slot_entry(next) & JUMP_OEE) limit = st.limit.oee;
+        if (slot_entry(st.e) & JUMP_J2) limit = st.limit.j2;
+#endif
+        st.e = next;
+#endif
     } else {
+#if ARU_CERTIFY && ARU_CERTIFY_STEPS
+        shard_pair<true>(n, cutoff, &st.steps);
+        shard_pair<true>(n, cutoff, &st.steps);
+#else
         shard_pair<true>(n, cutoff);
         shard_pair<true>(n, cutoff);
+#endif
         st.e = shard_jump_entry(jt, n.lo);
     }
-    hash ^= n.lo + 1;
+    shard_mix(hash, n);
     return shard_less(n, limit);
 }
 #else
@@ -444,7 +694,7 @@ __device__ __forceinline__ ShardState seed_shard_state(ShardPrefix, ShardPrefix 
     return {seed_shard_trajectory(less, suffix, power), make_shard_start(less, suffix)};
 }
 
-__device__ __forceinline__ bool shard_step(ShardState& st, const JumpSlot*, u32& hash, u32& cutoff) {
+__device__ __forceinline__ bool shard_step(ShardState& st, const JumpSlot*, Hash& hash, u32& cutoff) {
     return shard_checkpoint(st.n, st.limit, hash, cutoff);
 }
 #endif
@@ -452,17 +702,27 @@ __device__ __forceinline__ bool shard_step(ShardState& st, const JumpSlot*, u32&
 // Runs one candidate to its exit. less is shard_minus_one(prefix).
 __device__ __forceinline__ void shard_run(ShardPrefix prefix, ShardPrefix less, u32 a, uint3 power,
                                           const JumpSlot* jt,
-                                          u32& hash, u32* count, ShardStart* cutoffs, u32 capacity) {
+                                          Hash& hash, u32* count, ShardStart* cutoffs, u32 capacity) {
     ShardState st = seed_shard_state(prefix, less, a, power, jt, make_merge_base(prefix));
     u32 cutoff = 0;
     while (!shard_step(st, jt, hash, cutoff)) {}
     if (cutoff) record_shard_cutoff(make_shard_start(prefix, a), count, cutoffs, capacity);
 }
 
-__device__ __forceinline__ void shard_finish_prefix(u32 idx, u32 hash, u32* results,
+__device__ __forceinline__ void shard_finish_prefix(u32 idx, Hash hash, u32* results,
                                                     u32 sample_first, u32 sample_count) {
-    if (hash != 0) atomicXor(results + idx % HASHTABLESIZE, hash);
-    if (idx - sample_first < sample_count) results[HASHTABLESIZE + idx - sample_first] = hash;
+    if (u32(hash) != 0) atomicXor(results + idx % HASHTABLESIZE, u32(hash));
+    if (u32(hash >> 32) != 0) atomicXor(results + HASH_HI + idx % HASHTABLESIZE, u32(hash >> 32));
+    if (idx - sample_first < sample_count) {
+        results[HASHTABLESIZE + idx - sample_first] = u32(hash);
+        results[HASH_HI + HASHTABLESIZE + idx - sample_first] = u32(hash >> 32);
+    }
+}
+
+// XOR over the warp of a 64-bit value, in every lane.
+__device__ __forceinline__ Hash shard_reduce_xor(Hash h) {
+    constexpr u32 full = 0xffffffffu;
+    return Hash(__reduce_xor_sync(full, u32(h))) | (Hash(__reduce_xor_sync(full, u32(h >> 32))) << 32);
 }
 
 #ifndef ARU_SHARD_CARRY
@@ -476,6 +736,17 @@ __device__ __forceinline__ void shard_finish_prefix(u32 idx, u32 hash, u32* resu
 #endif
 static_assert(!ARU_SHARD_CARRY || ARU_SHARD_KERNEL == 2);
 static_assert(!ARU_GPU_EXPAND || ARU_SHARD_CARRY, "ARU_GPU_EXPAND needs ARU_SHARD_CARRY=1");
+static_assert(!ARU_CERTIFY || ARU_SHARD_CARRY, "ARU_CERTIFY needs ARU_SHARD_CARRY=1");
+#if ARU_CERTIFY
+// The certificate words of a batch: per prefix with survivors, its launch index, its survivor
+// count, then one packed word per survivor (cert::pack) in the order of the survivor list.
+// With ARU_CERT_SEGMENTS, the buffer starts with one count per warp (W = the launch's warps),
+// then W equal segments; warp w appends its prefixes to segment w and writes how many words
+// it needed to count w, and the largest need goes to results[HASH_WORDS + 1]. Without, a
+// warp reserves a prefix's words with one atomic on results[HASH_WORDS + 1]. Either way,
+// words that do not fit are not written and the host reruns the batch with more room.
+constexpr u32 CERT_COUNT_WORD = HASH_WORDS + 1;
+#endif
 
 // Start s of a running candidate, from its descent limit s - 1. That limit is
 // make_shard_start(shard_minus_one(prefix), suffix), which only changes the low
@@ -487,7 +758,11 @@ __device__ __forceinline__ ShardStart shard_state_start(const ShardState& st) {
     const ShardStart d = st.limit;
 #endif
     const u64 low = ((u64(d.mid) << 32) | d.lo) + 1;
+#if ARU_WIDE
+    return {u32(low), u32(low >> 32), d.hi, d.top};
+#else
     return {u32(low), u32(low >> 32), d.hi};
+#endif
 }
 
 // Step 2 for one prefix, by the whole warp: writes the suffixes that pass the lookahead and
@@ -502,8 +777,8 @@ __device__ __forceinline__ u32 shard_survivors(const u32* ARU_RESTRICT bv, u64 m
                                          + 4 * (upper & 0x3FFFF) + 4 * (upper >> 18)) % 9
                                       : u32(prefix.base % PREIMAGE_MOD);
     u64 index;
-    if constexpr (ARU_LOOKAHEAD_BITS <= 32) index = (u32(magic) * prefix.lo + SHARD_HIGH) & u32(mask);
-    else index = (magic * (u64(prefix.lo) | (u64(prefix.mid) << 32)) + SHARD_HIGH) & mask;
+    if constexpr (ARU_LOOKAHEAD_BITS <= 32) index = (u32(magic) * prefix.lo + u32(SHARD_HIGH)) & u32(mask);
+    else index = (magic * (u64(prefix.lo) | (u64(prefix.mid) << 32)) + shard_high64()) & mask;
     const u32* ARU_RESTRICT lookahead = bv + index / 32;
     const u32* ARU_RESTRICT residue = mod9 + LASTBITSTEPS * mod;
     __syncwarp(full); // every lane has read its item of the previous list
@@ -534,7 +809,8 @@ __device__ __forceinline__ void shard_warp_carry(const u32* ARU_RESTRICT flat, c
                                                  u32 prefixes, u64 magic, uint3 power, u32* results,
                                                  u32 sample_first, u32 sample_count, ShardStart* cutoffs,
                                                  u32 capacity, const JumpSlot* jt, u16* list,
-                                                 u32 first, u32 stride, const u32* seg) {
+                                                 u32 first, u32 stride, const u32* seg,
+                                                 u32* cert_words, u32 cert_capacity) {
     constexpr u32 full = 0xffffffffu;
     const u32 lane = threadIdx.x % 32;
     u32* const cutoff_count = results + HASH_WORDS;
@@ -546,9 +822,22 @@ __device__ __forceinline__ void shard_warp_carry(const u32* ARU_RESTRICT flat, c
     bool active = false;
     u32 cutoff = 0;
     ShardState st{};
-    u32 hash = 0;               // this lane's finished candidates
-    u32 run_hash = 0;           // this lane's running candidate
+    Hash hash = 0;              // this lane's finished candidates
+    Hash run_hash = 0;          // this lane's running candidate
     u32 run_sample = ~0u;       // its prefix's sample slot
+#if ARU_CERTIFY
+    u32 prefix_slot = ~0u;      // the open prefix's first survivor word, if it has room
+    u32 run_slot = ~0u;         // the running candidate's word
+    u32 run_suffix = 0;
+#if ARU_CERT_SEGMENTS
+    // This warp's segment (first is the warp's index and stride the number of warps).
+    const u32 seg_words = cert_capacity > stride ? (cert_capacity - stride) / stride : 0;
+    const u32 seg_base = stride + first * seg_words;
+    u32 seg_used = 0;           // words this warp needed so far (warp-uniform)
+#endif
+#else
+    (void)cert_words; (void)cert_capacity;
+#endif
     // The open group's bitvector and index mask, and (SEGMENTED) its constants. Without
     // segments they are fixed for the launch; with them they change only with the segment
     // (or per record in the overflow segment).
@@ -587,6 +876,27 @@ __device__ __forceinline__ void shard_warp_carry(const u32* ARU_RESTRICT flat, c
                 merge = make_merge_base(prefix);
                 sample = idx - sample_first < sample_count ? idx - sample_first : ~0u;
                 total = shard_survivors(bv, mask, mod9, prefix, magic, list, lane);
+#if ARU_CERTIFY
+                prefix_slot = ~0u;
+                if (total != 0) {
+#if ARU_CERT_SEGMENTS
+                    if (seg_used + total + 2 <= seg_words) {
+                        const u32 at = seg_base + seg_used;
+                        if (lane == 0) { cert_words[at] = idx; cert_words[at + 1] = total; }
+                        prefix_slot = at + 2;
+                    }
+                    seg_used += total + 2;
+#else
+                    u32 at = 0;
+                    if (lane == 0) at = atomicAdd(results + CERT_COUNT_WORD, total + 2);
+                    at = __shfl_sync(full, at, 0);
+                    if (u64(at) + total + 2 <= cert_capacity) {
+                        if (lane == 0) { cert_words[at] = idx; cert_words[at + 1] = total; }
+                        prefix_slot = at + 2;
+                    }
+#endif
+                }
+#endif
                 next = 0;
                 idx += stride;
                 continue;
@@ -597,6 +907,10 @@ __device__ __forceinline__ void shard_warp_carry(const u32* ARU_RESTRICT flat, c
                 st = seed_shard_state(prefix, less, list[item], power, jt, merge);
                 run_hash = 0;
                 run_sample = sample;
+#if ARU_CERTIFY
+                run_slot = prefix_slot == ~0u ? ~0u : prefix_slot + item;
+                run_suffix = list[item];
+#endif
                 active = true;
             }
             next += __popc(parked);
@@ -608,13 +922,31 @@ __device__ __forceinline__ void shard_warp_carry(const u32* ARU_RESTRICT flat, c
         if (active && done) {
             active = false;
             hash ^= run_hash;
-            if (run_sample != ~0u) atomicXor(results + HASHTABLESIZE + run_sample, run_hash);
+            if (run_sample != ~0u) {
+                atomicXor(results + HASHTABLESIZE + run_sample, u32(run_hash));
+                atomicXor(results + HASH_HI + HASHTABLESIZE + run_sample, u32(run_hash >> 32));
+            }
             if (cutoff) record_shard_cutoff(shard_state_start(st), cutoff_count, cutoffs, capacity);
+#if ARU_CERTIFY
+            // The checker finds which relation holds at the exit, so only the step count
+            // (or, without ARU_CERTIFY_STEPS, nothing) goes with the suffix.
+            if (run_slot != ~0u)
+                cert_words[run_slot] = cert::pack(run_suffix, cutoff ? cert::EXIT_CUTOFF : 0,
+                                                  ARU_CERTIFY_STEPS ? st.steps : cert::STEP_MAX);
+#endif
             cutoff = 0;
         }
     }
-    const u32 warp_hash = __reduce_xor_sync(full, hash);
-    if (lane == 0 && warp_hash != 0) atomicXor(results + first % HASHTABLESIZE, warp_hash);
+    const Hash warp_hash = shard_reduce_xor(hash);
+    if (lane == 0 && u32(warp_hash) != 0) atomicXor(results + first % HASHTABLESIZE, u32(warp_hash));
+    if (lane == 0 && u32(warp_hash >> 32) != 0)
+        atomicXor(results + HASH_HI + first % HASHTABLESIZE, u32(warp_hash >> 32));
+#if ARU_CERTIFY && ARU_CERT_SEGMENTS
+    if (lane == 0) {
+        if (first < cert_capacity) cert_words[first] = seg_used;
+        atomicMax(results + CERT_COUNT_WORD, seg_used);
+    }
+#endif
 }
 
 // SEGMENTED (shard72_kernel<true>): the input is segmented (see ShardSegments), with the
@@ -631,7 +963,8 @@ void shard72_kernel(const u32* ARU_RESTRICT flat, const u32* ARU_RESTRICT mod9,
                     u64 magic, uint3 power, u32* ARU_RESTRICT results,
                     u32 sample_first, u32 sample_count, ShardStart* ARU_RESTRICT cutoffs,
                     u32 capacity, const JumpEntry* ARU_RESTRICT jump_table,
-                    ShardSegments segments, const u32* ARU_RESTRICT group_counts) {
+                    ShardSegments segments, const u32* ARU_RESTRICT group_counts,
+                    u32* ARU_RESTRICT cert_words, u32 cert_capacity) {
     // SEGMENTED: seg[s] (s <= 16) is the launch index of segment s's first record and
     // seg[17] the total; seg[18 + s] is offset[s] - seg[s], so launch index i in segment s
     // is record i + seg[18 + s]. (In shared memory: indexing the parameter by segment
@@ -683,7 +1016,7 @@ void shard72_kernel(const u32* ARU_RESTRICT flat, const u32* ARU_RESTRICT mod9,
         shard_warp_carry<SEGMENTED>(flat, mod9, input, root, group, prefixes, magic, power, results,
                          sample_first, sample_count, cutoffs, capacity, jt,
                          survivors + (threadIdx.x / 32) * SURVIVOR_CAPACITY, first, gridDim.x * per_block,
-                         seg_smem);
+                         seg_smem, cert_words, cert_capacity);
     } else
     for (u32 idx = first; idx < prefixes; idx += gridDim.x * per_block) { // Warp-uniform.
     const ShardPrefix prefix = load_shard_prefix(input, idx, root);
@@ -697,12 +1030,12 @@ void shard72_kernel(const u32* ARU_RESTRICT flat, const u32* ARU_RESTRICT mod9,
     // The low B bits of T^62(start) + 1 are those of lo | mid << 32 (B <= 40 < 64); for
     // B <= 32, lo alone (the 32-bit form keeps the B <= 32 kernel as it was).
     u64 index;
-    if constexpr (ARU_LOOKAHEAD_BITS <= 32) index = (u32(magic) * prefix.lo + SHARD_HIGH) & u32(lookahead_mask(group));
-    else index = (magic * (u64(prefix.lo) | (u64(prefix.mid) << 32)) + SHARD_HIGH) & lookahead_mask(group);
+    if constexpr (ARU_LOOKAHEAD_BITS <= 32) index = (u32(magic) * prefix.lo + u32(SHARD_HIGH)) & u32(lookahead_mask(group));
+    else index = (magic * (u64(prefix.lo) | (u64(prefix.mid) << 32)) + shard_high64()) & lookahead_mask(group);
     const u32* ARU_RESTRICT lookahead = flat + lookahead_offset(group) + index / 32;
     const u32* ARU_RESTRICT residue = mod9 + LASTBITSTEPS * mod;
     u32* const cutoff_count = results + HASH_WORDS;
-    u32 hash = 0;
+    Hash hash = 0;
 
     if constexpr (ARU_SHARD_KERNEL == 0) {
 #if ARU_SHARD_CURSOR_REUSE
@@ -786,7 +1119,7 @@ void shard72_kernel(const u32* ARU_RESTRICT flat, const u32* ARU_RESTRICT mod9,
                 }
             }
         }
-        const u32 prefix_hash = __reduce_xor_sync(full, hash);
+        const Hash prefix_hash = shard_reduce_xor(hash);
         if (lane == 0) shard_finish_prefix(idx, prefix_hash, results, sample_first, sample_count);
     }
     }

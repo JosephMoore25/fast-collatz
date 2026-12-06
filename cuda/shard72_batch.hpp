@@ -18,7 +18,8 @@ static size_t SHARD_SLOT_COUNT = ARU_SHARD_SLOTS;
 struct SpotCheckJob {
     std::vector<u32> records;
     ShardRoot root;
-    u32 group, threepower, gpu_hash;
+    u32 group, threepower;
+    Hash gpu_hash;
 };
 
 struct SpotChecker {
@@ -42,7 +43,7 @@ struct SpotChecker {
                 job = std::move(jobs.front());
                 jobs.pop_front();
             }
-            u32 reference = 0;
+            Hash reference = 0;
             for (size_t i = 0; i < job.records.size() / ARU_SHARD_WORDS; ++i) {
                 const u32* record = job.records.data() + i * ARU_SHARD_WORDS;
                 const ShardPrefix prefix = decode_shard_prefix(record, job.root);
@@ -51,8 +52,8 @@ struct SpotChecker {
                 reference ^= search2(prefix.base, THREEPOWEROFFSET + group, number, &scratch, group);
             }
             if (reference != job.gpu_hash) {
-                fprintf(stderr, "Shard whole-batch spot check failed: group %u, CPU %08X, GPU %08X\n",
-                        job.group, reference, job.gpu_hash);
+                fprintf(stderr, "Shard whole-batch spot check failed: group %u, CPU %016llX, GPU %016llX\n",
+                        job.group, (unsigned long long)reference, (unsigned long long)job.gpu_hash);
                 // Exit at once from this thread: std::exit would destroy SPOT_CHECKER,
                 // whose thread (this one) is still joinable, and abort instead.
                 std::fflush(nullptr);
@@ -111,6 +112,12 @@ struct ShardBatch {
     u32 sample_count = 0;
     bool whole_check = false;
     StreamUnit* owner = nullptr; // stream mode: the unit this batch's records belong to
+    u32* cert = nullptr;         // ARU_CERTIFY: the batch's certificate words (shard72_gpu.cuh)
+    u32 cert_capacity = 0;
+    u32 cert_warps = 0;          // warps of the last launch (ARU_CERT_SEGMENTS)
+#if ARU_CERTIFY
+    certgpu::Context gpu_check;  // COLLATZ_CERT_GPU: the on-device checker's scratch
+#endif
 #if ARU_GPU_EXPAND
     // An expand batch: nodes for expand_kernel, whose leaves stay on the GPU.
     bool expanded = false;
@@ -133,6 +140,12 @@ struct ShardBatch {
         CUDA_CHECK(cudaMalloc(&input, SHARD_BUFFER_WORDS * sizeof(u32)));
         CUDA_CHECK(cudaMalloc(&output, sizeof(pageable_output)));
         CUDA_CHECK(cudaMalloc(&cutoffs, size_t(capacity) * sizeof(ShardStart)));
+#if ARU_CERTIFY
+        // COLLATZ_CERT_WORDS: the initial room per slot (default 8M words); the buffer
+        // grows when a batch needs more.
+        cert_capacity = std::getenv("COLLATZ_CERT_WORDS") ? u32(atoll(std::getenv("COLLATZ_CERT_WORDS"))) : 8u << 20;
+        CUDA_CHECK(cudaMalloc(&cert, size_t(cert_capacity) * sizeof(u32)));
+#endif
         if (SHARD_SLOT_COUNT > 1) {
             CUDA_CHECK(cudaMallocHost(&pinned_output, sizeof(pageable_output)));
         }
@@ -160,6 +173,10 @@ struct ShardBatch {
         }
 #endif
         if (pinned_output) CUDA_CHECK(cudaFreeHost(pinned_output));
+        if (cert) CUDA_CHECK(cudaFree(cert));
+#if ARU_CERTIFY
+        gpu_check.release();
+#endif
         CUDA_CHECK(cudaFree(cutoffs));
         CUDA_CHECK(cudaFree(output));
         CUDA_CHECK(cudaFree(input));
@@ -202,6 +219,7 @@ static void enqueue_shard_kernel(ShardPipeline& pipeline, ShardBatch& batch, Pre
     const u32 prefixes = batch.words / ARU_SHARD_WORDS;
     const u32 threads = prefixes * (ARU_SHARD_KERNEL ? 32 : 1);
     const u32 blocks = std::min((threads + ARU_THREADS - 1) / ARU_THREADS, shard_grid_limit());
+    batch.cert_warps = blocks * (ARU_THREADS / 32);
     const u128 power = THREEPOWERS[batch.threepower];
     CUDA_CHECK(cudaMemsetAsync(batch.output, 0, sizeof(batch.pageable_output), batch.stream));
     shard72_kernel<false><<<blocks, ARU_THREADS, SHARD_DYNAMIC_SMEM, batch.stream>>>(
@@ -209,7 +227,7 @@ static void enqueue_shard_kernel(ShardPipeline& pipeline, ShardBatch& batch, Pre
         batch.group, prefixes, TABLES.magicnumbers[batch.group],
         make_uint3(u32(power), u32(power >> 32), u32(power >> 64)), batch.output,
         batch.sample_first, batch.sample_count, batch.cutoffs, batch.capacity, D_JUMP,
-        ShardSegments{}, nullptr);
+        ShardSegments{}, nullptr, batch.cert, batch.cert_capacity);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaMemcpyAsync(batch.host_output(), batch.output, sizeof(batch.pageable_output),
                                cudaMemcpyDeviceToHost, batch.stream));
@@ -228,7 +246,7 @@ static void enqueue_expand_batch(ShardPipeline& pipeline, ShardBatch& batch, Pre
         pipeline.flat, pipeline.mod9, batch.d_leaves, {data->shard_base, data->shard_depth},
         0, 0, 0, make_uint3(0, 0, 0), batch.output,
         batch.sample_first, batch.sample_count, batch.cutoffs, batch.capacity, D_JUMP,
-        batch.segments, batch.output + EXPAND_GROUP_COUNTS);
+        batch.segments, batch.output + EXPAND_GROUP_COUNTS, nullptr, 0);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaMemcpyAsync(batch.host_output(), batch.output, sizeof(batch.pageable_output),
                                cudaMemcpyDeviceToHost, batch.stream));
@@ -243,12 +261,12 @@ static void enqueue_batch(ShardPipeline& pipeline, ShardBatch& batch, Precompute
 }
 
 // The CPU hash of one record (search2 without reporting cutoffs).
-static u32 shard_reference(PrecomputedData* data, const u32* record, u32 group) {
+static Hash shard_reference(PrecomputedData* data, const u32* record, u32 group) {
     const ShardPrefix prefix = decode_shard_prefix(record, {data->shard_base, data->shard_depth});
     const u128 number = u128(prefix.lo) | (u128(prefix.mid) << 32) | (u128(prefix.hi) << 64);
     if constexpr (ARU_SHARD_WORDS == 6) group = record[5];
     data->report_cutoffs = false;
-    const u32 result = search2(prefix.base, THREEPOWEROFFSET + group, number, data, group);
+    const Hash result = search2(prefix.base, THREEPOWEROFFSET + group, number, data, group);
     data->report_cutoffs = true;
     return result;
 }
@@ -263,7 +281,7 @@ static void retire_shard_batch(ShardPipeline& pipeline, ShardBatch& batch, Preco
     batch.owner = nullptr;
     std::vector<u32> owned_cutoffs;
     std::vector<u32>* const worker_sink = data->cutoff_sink;
-    const u32 worker_hash = data->complete_hash;
+    const Hash worker_hash = data->complete_hash;
     if (owner) {
         data->cutoff_sink = &owned_cutoffs;
         data->complete_hash = 0;
@@ -357,8 +375,92 @@ static void retire_shard_batch(ShardPipeline& pipeline, ShardBatch& batch, Preco
         }
         ++data->shard_retries;
     }
-    u32 hash = 0;
-    for (u32 i = 0; i < HASHTABLESIZE; ++i) hash ^= output[i];
+#if ARU_CERTIFY
+    if (cert::SINK.enabled) {
+        u32 words = output[CERT_COUNT_WORD];
+#if ARU_CERT_SEGMENTS
+        // words is the largest need of one warp; the room is per warp.
+        const u32 W = batch.cert_warps;
+        const auto room = [&] { return batch.cert_capacity > W ? (batch.cert_capacity - W) / W : 0u; };
+        if (words > room()) {
+            const u32 expected = words, expected_cutoffs = cutoff_count;
+            CUDA_CHECK(cudaFree(batch.cert));
+            batch.cert_capacity = u32(std::min<u64>(u64(W) * (1 + words + words / 4), 0xffffffffu));
+#else
+        if (words > batch.cert_capacity) {
+            // Rerun with room for every word, as for the cutoffs above.
+            const u32 expected = words, expected_cutoffs = cutoff_count;
+            CUDA_CHECK(cudaFree(batch.cert));
+            batch.cert_capacity = words + words / 4;
+#endif
+            if (std::getenv("COLLATZ_CERT_DEBUG")) {
+                size_t free_bytes = 0, total_bytes = 0;
+                cudaMemGetInfo(&free_bytes, &total_bytes);
+                fprintf(stderr, "Certificate buffer: need %u words, new capacity %u words, prefixes %zu, "
+                                "%.2f GiB free\n", words, batch.cert_capacity, batch.words / ARU_SHARD_WORDS,
+                        free_bytes / double(1u << 30));
+            }
+            CUDA_CHECK(cudaMalloc(&batch.cert, size_t(batch.cert_capacity) * sizeof(u32)));
+            enqueue_batch(pipeline, batch, data);
+            CUDA_CHECK(cudaStreamSynchronize(batch.stream));
+            words = output[CERT_COUNT_WORD];
+            if (words != expected || output[HASH_WORDS] != expected_cutoffs) {
+                fprintf(stderr, "Certificate word count changed on rerun\n");
+                std::exit(EXIT_FAILURE);
+            }
+        }
+    }
+#if ARU_CERT_SEGMENTS
+    if (cert::SINK.enabled && cert::GPU_CHECK) {
+        // The independent checker reads the words where they are (tools/cert_gpu.cuh).
+        const u32 W = batch.cert_warps, seg = (batch.cert_capacity - W) / W;
+        batch.gpu_check.init(cert::GPU_SPEC);
+        batch.gpu_check.check(batch.stream, batch.input, ARU_SHARD_WORDS, u32(batch.words / ARU_SHARD_WORDS),
+                              batch.cert, W, seg);
+    }
+    if (cert::SINK.enabled && cert::GPU_CHECK == 1 && !cert::SINK.discard) {
+        const u32 count = u32(batch.words / ARU_SHARD_WORDS);
+        for (u32 i = 0; i < count; ++i) {
+            const u32* record = batch.records + size_t(i) * ARU_SHARD_WORDS;
+            data->cert.prefix_checked(batch.group, u64(record[0]) | (u64(record[1]) << 32));
+        }
+    } else
+#else
+    if (cert::GPU_CHECK) { fprintf(stderr, "COLLATZ_CERT_GPU needs ARU_CERT_SEGMENTS=1\n"); std::exit(EXIT_FAILURE); }
+#endif
+    if (cert::SINK.enabled && !cert::SINK.discard) { // discard (timing): the GPU wrote every word
+        const u32 count = u32(batch.words / ARU_SHARD_WORDS);
+        std::vector<u32> at(count, ~0u);
+        auto index = [&](const std::vector<u32>& buffer, u32 from, u32 to) {
+            for (u32 pos = from; pos < to; pos += buffer[pos + 1] + 2) {
+                if (pos + 1 >= to || buffer[pos] >= count || at[buffer[pos]] != ~0u) {
+                    fprintf(stderr, "Malformed certificate words in a batch\n");
+                    std::exit(EXIT_FAILURE);
+                }
+                at[buffer[pos]] = pos;
+            }
+        };
+#if ARU_CERT_SEGMENTS
+        const u32 W = batch.cert_warps, seg = (batch.cert_capacity - W) / W;
+        std::vector<u32> buffer(size_t(W) + size_t(W) * seg);
+        CUDA_CHECK(cudaMemcpy(buffer.data(), batch.cert, buffer.size() * sizeof(u32), cudaMemcpyDeviceToHost));
+        for (u32 w = 0; w < W; ++w) index(buffer, W + w * seg, W + w * seg + buffer[w]);
+#else
+        const u32 words = output[CERT_COUNT_WORD];
+        std::vector<u32> buffer(words);
+        if (words) CUDA_CHECK(cudaMemcpy(buffer.data(), batch.cert, size_t(words) * sizeof(u32), cudaMemcpyDeviceToHost));
+        index(buffer, 0, words);
+#endif
+        for (u32 i = 0; i < count; ++i) {
+            const u32* record = batch.records + size_t(i) * ARU_SHARD_WORDS;
+            const u64 base = u64(record[0]) | (u64(record[1]) << 32);
+            if (at[i] == ~0u) data->cert.prefix(batch.group, base, nullptr, 0);
+            else data->cert.prefix(batch.group, base, buffer.data() + at[i] + 2, buffer[at[i] + 1]);
+        }
+    }
+#endif
+    Hash hash = 0;
+    for (u32 i = 0; i < HASHTABLESIZE; ++i) hash ^= hash_join(output[i], output[HASH_HI + i]);
 
     // The batch's records: host-written ones are in the pinned buffer, expanded leaves
     // only on the GPU (copied back only for the checks that need them).
@@ -408,10 +510,11 @@ static void retire_shard_batch(ShardPipeline& pipeline, ShardBatch& batch, Preco
 
     for (u32 i = 0; i < batch.sample_count; ++i) {
         const u32 index = batch.sample_first + i;
-        const u32 cpu = shard_reference(data, records + size_t(index) * ARU_SHARD_WORDS, batch.group);
-        if (cpu != output[HASHTABLESIZE + i]) {
-            fprintf(stderr, "Shard prefix spot check failed: group %u, index %u, CPU %08X, GPU %08X\n",
-                    batch.group, index, cpu, output[HASHTABLESIZE + i]);
+        const Hash cpu = shard_reference(data, records + size_t(index) * ARU_SHARD_WORDS, batch.group);
+        const Hash gpu = hash_join(output[HASHTABLESIZE + i], output[HASH_HI + HASHTABLESIZE + i]);
+        if (cpu != gpu) {
+            fprintf(stderr, "Shard prefix spot check failed: group %u, index %u, CPU %016llX, GPU %016llX\n",
+                    batch.group, index, (unsigned long long)cpu, (unsigned long long)gpu);
             std::exit(EXIT_FAILURE);
         }
     }
@@ -429,16 +532,26 @@ static void retire_shard_batch(ShardPipeline& pipeline, ShardBatch& batch, Preco
         CUDA_CHECK(cudaMemcpy(starts.data(), batch.cutoffs, starts.size() * sizeof(ShardStart),
                               cudaMemcpyDeviceToHost));
         if (data->cutoff_sink) {
+#if ARU_WIDE
+            for (ShardStart start : starts)
+                data->cutoff_sink->insert(data->cutoff_sink->end(), {start.lo, start.mid, start.hi, start.top});
+        } else {
+            for (ShardStart start : starts) {
+                if (start.top) printf("%X%08X%08X%08X\n", start.top, start.hi, start.mid, start.lo);
+                else printf("%X%08X%08X\n", start.hi, start.mid, start.lo);
+            }
+#else
             for (ShardStart start : starts) data->cutoff_sink->insert(data->cutoff_sink->end(), {start.lo, start.mid, start.hi});
         } else {
             for (ShardStart start : starts) printf("%X%08X%08X\n", start.hi, start.mid, start.lo);
+#endif
         }
     }
     data->complete_hash ^= hash;
     STREAM_PROGRESS.fetch_add(retired, std::memory_order_relaxed);
 #if ARU_STREAM_CAPABLE
     if (owner) {
-        const u32 owned_hash = data->complete_hash;
+        const Hash owned_hash = data->complete_hash;
         data->cutoff_sink = worker_sink;
         data->complete_hash = worker_hash;
         // After any whole-batch check of this batch was queued, so the unit waits for it.
@@ -485,7 +598,7 @@ static u64 submit_shard_batch(PrecomputedData* data, u32 group, u32* flat, u32* 
         batch.sample_first = first(data->prefix_rng);
     }
 #endif
-    batch.whole_check = (ARU_FORCE_SPOTCHECK && data->batch_ordinal == 0) || data->dis(data->gen) == 1;
+    batch.whole_check = (ARU_FORCE_SPOTCHECK && (data->batch_ordinal == 0 || ARU_FORCE_SPOTCHECK >= 2)) || data->dis(data->gen) == 1;
     ++data->batch_ordinal;
 #if ARU_HOST_ONLY
     pipeline.next = (pipeline.next + 1) % pipeline.slots.size();
@@ -544,7 +657,7 @@ static u64 submit_expand_batch(PrecomputedData* data, u32* flat, u32* mod9) {
         batch.sample_first = first(data->prefix_rng);
     }
 #endif
-    batch.whole_check = (ARU_FORCE_SPOTCHECK && data->batch_ordinal == 0) || data->dis(data->gen) == 1;
+    batch.whole_check = (ARU_FORCE_SPOTCHECK && (data->batch_ordinal == 0 || ARU_FORCE_SPOTCHECK >= 2)) || data->dis(data->gen) == 1;
     ++data->batch_ordinal;
     CUDA_CHECK(cudaMemcpyAsync(batch.d_nodes, batch.node_records, batch.words * sizeof(u32),
                                cudaMemcpyHostToDevice, batch.stream));

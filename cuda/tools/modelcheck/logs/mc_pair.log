@@ -1,0 +1,140 @@
+[PROVED        ]     0.02s  1a shard_pair L167: a == min(trailing ones(n), 8)
+[PROVED        ]     0.03s  1a' same with ARU_SHARD_CTZ=1 (31 - clz(x & -x))
+[PROVED        ]     1.07s  1c shard_pair L187-191: n >> b, b == min(tz(n), 31), low b bits zero (b even T-steps)
+[PROVED        ]     0.05s  1c' L187 with ARU_SHARD_CTZ=1
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=0
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=1
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=2
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=3
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=4
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=5
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=6
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=7
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=8
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=9
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=10
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=11
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=12
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=13
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=14
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=15
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=16
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=17
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=18
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=19
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=20
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=21
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=22
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=23
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=24
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=25
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=26
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=27
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=28
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=29
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=30
+[PROVED        ]     0.00s  1f funnelshift_r == lo div 2^s + (hi mod 2^s) 2^(32-s) (no wrap), s=31
+[PROVED        ]     0.20s  1b shard_pair<false> odd run C=97 a=0
+[PROVED        ]     0.26s  1b shard_pair<false> odd run C=97 a=1
+[PROVED        ]     0.51s  1b shard_pair<false> odd run C=97 a=2
+[PROVED        ]     0.53s  1b shard_pair<false> odd run C=97 a=3
+[PROVED        ]     0.31s  1b shard_pair<false> odd run C=97 a=4
+[PROVED        ]     0.72s  1b shard_pair<false> odd run C=97 a=5
+[PROVED        ]     0.28s  1b shard_pair<false> odd run C=97 a=6
+[PROVED        ]     0.39s  1b shard_pair<false> odd run C=97 a=7
+[PROVED        ]     0.30s  1b shard_pair<false> odd run C=97 a=8
+[PROVED        ]     0.31s  1b shard_pair<true> odd run C=97 a=0
+[PROVED        ]     0.78s  1b shard_pair<true> odd run C=97 a=1
+[PROVED        ]     1.63s  1b shard_pair<true> odd run C=97 a=2
+[PROVED        ]     2.18s  1b shard_pair<true> odd run C=97 a=3
+[PROVED        ]     1.17s  1b shard_pair<true> odd run C=97 a=4
+[PROVED        ]     0.68s  1b shard_pair<true> odd run C=97 a=5
+[PROVED        ]     7.32s  1b shard_pair<true> odd run C=97 a=6
+[PROVED        ]     2.77s  1b shard_pair<true> odd run C=97 a=7
+[PROVED        ]     2.13s  1b shard_pair<true> odd run C=97 a=8
+[PROVED        ]     0.37s  1b shard_pair<false> odd run C=100 a=0
+[PROVED        ]     0.17s  1b shard_pair<false> odd run C=100 a=1
+[PROVED        ]     0.37s  1b shard_pair<false> odd run C=100 a=2
+[PROVED        ]     0.37s  1b shard_pair<false> odd run C=100 a=3
+[PROVED        ]     0.30s  1b shard_pair<false> odd run C=100 a=4
+[PROVED        ]     1.36s  1b shard_pair<false> odd run C=100 a=5
+[PROVED        ]     0.64s  1b shard_pair<false> odd run C=100 a=6
+[PROVED        ]     0.96s  1b shard_pair<false> odd run C=100 a=7
+[PROVED        ]     0.37s  1b shard_pair<false> odd run C=100 a=8
+[PROVED        ]     0.16s  1b shard_pair<true> odd run C=100 a=0
+[PROVED        ]     0.75s  1b shard_pair<true> odd run C=100 a=1
+[PROVED        ]     2.73s  1b shard_pair<true> odd run C=100 a=2
+[PROVED        ]     1.91s  1b shard_pair<true> odd run C=100 a=3
+[PROVED        ]     1.48s  1b shard_pair<true> odd run C=100 a=4
+[PROVED        ]     1.77s  1b shard_pair<true> odd run C=100 a=5
+[PROVED        ]     3.31s  1b shard_pair<true> odd run C=100 a=6
+[PROVED        ]     1.65s  1b shard_pair<true> odd run C=100 a=7
+[PROVED        ]     2.52s  1b shard_pair<true> odd run C=100 a=8
+[PROVED        ]     0.24s  1b shard_pair<false> odd run C=106 a=0
+[PROVED        ]     0.57s  1b shard_pair<false> odd run C=106 a=1
+[PROVED        ]     0.64s  1b shard_pair<false> odd run C=106 a=2
+[PROVED        ]     0.49s  1b shard_pair<false> odd run C=106 a=3
+[PROVED        ]     0.56s  1b shard_pair<false> odd run C=106 a=4
+[PROVED        ]     0.56s  1b shard_pair<false> odd run C=106 a=5
+[PROVED        ]     0.53s  1b shard_pair<false> odd run C=106 a=6
+[PROVED        ]     0.44s  1b shard_pair<false> odd run C=106 a=7
+[PROVED        ]     0.28s  1b shard_pair<false> odd run C=106 a=8
+[PROVED        ]     0.25s  1b shard_pair<true> odd run C=106 a=0
+[PROVED        ]     0.76s  1b shard_pair<true> odd run C=106 a=1
+[PROVED        ]     1.25s  1b shard_pair<true> odd run C=106 a=2
+[PROVED        ]     1.24s  1b shard_pair<true> odd run C=106 a=3
+[PROVED        ]     1.64s  1b shard_pair<true> odd run C=106 a=4
+[PROVED        ]     1.61s  1b shard_pair<true> odd run C=106 a=5
+[PROVED        ]     3.26s  1b shard_pair<true> odd run C=106 a=6
+[PROVED        ]     3.17s  1b shard_pair<true> odd run C=106 a=7
+[PROVED        ]     3.19s  1b shard_pair<true> odd run C=106 a=8
+[PROVED        ]     0.17s  1b shard_pair<false> odd run C=110 a=0
+[PROVED        ]     0.33s  1b shard_pair<false> odd run C=110 a=1
+[PROVED        ]     0.59s  1b shard_pair<false> odd run C=110 a=2
+[PROVED        ]     0.51s  1b shard_pair<false> odd run C=110 a=3
+[PROVED        ]     0.42s  1b shard_pair<false> odd run C=110 a=4
+[PROVED        ]     0.63s  1b shard_pair<false> odd run C=110 a=5
+[PROVED        ]     0.58s  1b shard_pair<false> odd run C=110 a=6
+[PROVED        ]     0.57s  1b shard_pair<false> odd run C=110 a=7
+[PROVED        ]     0.74s  1b shard_pair<false> odd run C=110 a=8
+[PROVED        ]     0.29s  1b shard_pair<true> odd run C=110 a=0
+[PROVED        ]     0.49s  1b shard_pair<true> odd run C=110 a=1
+[PROVED        ]     1.67s  1b shard_pair<true> odd run C=110 a=2
+[PROVED        ]     3.33s  1b shard_pair<true> odd run C=110 a=3
+[PROVED        ]     1.80s  1b shard_pair<true> odd run C=110 a=4
+[PROVED        ]     3.89s  1b shard_pair<true> odd run C=110 a=5
+[PROVED        ]     0.43s  1b shard_pair<true> odd run C=110 a=6
+[PROVED        ]     2.06s  1b shard_pair<true> odd run C=110 a=7
+[PROVED        ]     3.95s  1b shard_pair<true> odd run C=110 a=8
+[PROVED        ]     0.16s  1b shard_pair<false> odd run C=123 a=0
+[PROVED        ]     0.50s  1b shard_pair<false> odd run C=123 a=1
+[PROVED        ]     0.44s  1b shard_pair<false> odd run C=123 a=2
+[PROVED        ]     0.34s  1b shard_pair<false> odd run C=123 a=3
+[PROVED        ]     0.48s  1b shard_pair<false> odd run C=123 a=4
+[PROVED        ]     0.42s  1b shard_pair<false> odd run C=123 a=5
+[PROVED        ]     0.61s  1b shard_pair<false> odd run C=123 a=6
+[PROVED        ]     0.76s  1b shard_pair<false> odd run C=123 a=7
+[PROVED        ]     0.32s  1b shard_pair<false> odd run C=123 a=8
+[PROVED        ]     0.28s  1b shard_pair<true> odd run C=123 a=0
+[PROVED        ]     1.01s  1b shard_pair<true> odd run C=123 a=1
+[PROVED        ]     1.42s  1b shard_pair<true> odd run C=123 a=2
+[PROVED        ]     1.45s  1b shard_pair<true> odd run C=123 a=3
+[PROVED        ]     1.99s  1b shard_pair<true> odd run C=123 a=4
+[PROVED        ]     0.85s  1b shard_pair<true> odd run C=123 a=5
+[PROVED        ]     1.88s  1b shard_pair<true> odd run C=123 a=6
+[PROVED        ]     0.60s  1b shard_pair<true> odd run C=123 a=7
+[PROVED        ]     1.29s  1b shard_pair<true> odd run C=123 a=8
+[COUNTEREXAMPLE]     0.96s  1b shard_pair<true> odd run C=124 a=8 (C=124, n+1 <= 2^124: tightness)
+      lo = 0xffffffff
+      mid = 0xffffffff
+      hi = 0x0
+      top = 0x9fd1d00
+      code = 0x43d00000019a0ffffffffffffff
+      spec = 0x10000043d00000019a0ffffffffffffff
+[COUNTEREXAMPLE]     0.78s  1b shard_pair<true> odd run C=123 a=8 (domain + 2^8: tightness of floor(2^136/3^8))
+      lo = 0xf652ccff
+      mid = 0x7c5a0df7
+      hi = 0xaa3cca6d
+      top = 0x9fd1cd5
+      code = 0x17ec
+      spec = 0x1000000000000000000000000000017ec

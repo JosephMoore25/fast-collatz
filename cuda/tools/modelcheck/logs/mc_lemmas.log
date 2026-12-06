@@ -1,0 +1,82 @@
+[PROVED        ]     0.00s  6a x even => (x/2) mod 9 == 5*(x mod 9) mod 9
+[PROVED        ]     0.00s  6a x odd => ((3x+1)/2) mod 9 == 5*(3*(x mod 9)+1) mod 9
+[PROVED        ]     0.00s  6a x even => (x/2) mod 81 == 41*(x mod 81) mod 81
+[PROVED        ]     0.00s  6a x odd => ((3x+1)/2) mod 81 == 41*(3*(x mod 81)+1) mod 81
+[PROVED        ]     0.00s  6c pm: x = 2 mod 3 => ((2x-1)/3 < n <=> x <= floor(3n/2))
+[PROVED        ]     0.00s  6c j2: x = 8 mod 9 => (4(x+1)/9 - 1 < n <=> x + 1 <= 9 floor(n/4))
+[PROVED        ]     0.00s  6c j2 (no residue): 4(x+1) < 9(n+1) <=> x < ceil(9(n+1)/4) - 1
+[PROVED        ]     0.00s  6c oee: x odd => ((x-1)/2 < n <=> x < 2n + 1)
+[PROVED        ]     0.02s  6c merge_pm(x, n) true => x <= floor(3n/2)
+[PROVED        ]     0.29s  6c merge_j2(x, n) true => x + 1 <= 9 floor(n/4)
+[PROVED        ]     0.00s  6c merge_oee(x, n) true => x < 2n + 1
+[PROVED        ]    10.25s  6c tight far bound: x >= max(2n+1, 9 floor(n/4)) => no merge (far_bound's b = ceil(9(n+1)/4)-1 >= 9 floor(n/4))
+[PROVED        ]     0.00s  6b closed form, induction step: T(2u - 1) == 3u - 1 (u >= 1)
+[PROVED        ]     0.00s  6b 3^l mod 4: t = 1 mod 4 => 3t = 3 mod 4, t = 3 mod 4 => 3t = 1 mod 4
+[PROVED        ]     0.01s  6b l even: 3^l y - 1 = 0 mod 4 <=> y = 1 mod 4
+[PROVED        ]     0.01s  6b l odd: 3^l y - 1 = 0 mod 4 <=> 3y = 1 mod 4
+[PROVED        ]     0.01s  6b merge: Y odd, z = 3Y-1 = 0 mod 4 => T^2(Y-1) == T^2(3Y-1)
+[PROVED        ]     0.00s  6b unrolled l=1: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=2: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=3: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=4: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=5: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=6: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=7: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=8: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=9: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=10: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=11: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=12: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=13: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=14: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=15: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=16: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=17: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=18: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=19: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=20: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=21: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=22: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=23: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=24: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=25: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=26: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=27: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=28: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=29: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=30: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=31: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=32: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=33: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=34: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=35: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=36: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=37: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=38: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=39: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=40: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=41: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=42: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=43: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=44: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=45: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=46: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=47: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=48: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=49: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=50: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=51: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.00s  6b unrolled l=52: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=53: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=54: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=55: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=56: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=57: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=58: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=59: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=60: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=61: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=62: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=63: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     0.01s  6b unrolled l=64: T^l(2^l y - 1) == 3^l y - 1, y odd unbounded
+[PROVED        ]     5.07s  6b OEE closed form, mod-4 test and T^(l+1)(m) == T^(l+2)(x): every odd 3 <= x < 2^22  1048576 merging x, 0 failures

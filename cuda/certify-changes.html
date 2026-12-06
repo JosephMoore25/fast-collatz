@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Collatz verifier: what changed since main</title>
+<style>
+  :root {
+    --bg: #ffffff; --surface: #f6f7f9; --text: #1d2125; --muted: #5b636b; --line: #dde1e6;
+    --accent: #2b6cb0; --good: #1f7a4d; --bad: #b42318; --warn: #9a6700;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #15181b; --surface: #1e2226; --text: #e6e8ea; --muted: #a3abb3; --line: #33393f;
+            --accent: #7fb2ea; --good: #5cc18e; --bad: #f2867c; --warn: #e3b552; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 28px; line-height: 1.25; margin: 0 0 6px; }
+  h2 { font-size: 21px; margin: 44px 0 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+  h3 { font-size: 17px; margin: 26px 0 6px; }
+  p, li { max-width: 78ch; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  code { font: 13.5px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; background: var(--surface);
+         padding: 1px 5px; border-radius: 4px; }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0 6px; font-size: 14.5px; }
+  th, td { text-align: left; vertical-align: top; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+  th { font-weight: 600; color: var(--muted); font-size: 13px; text-transform: uppercase; letter-spacing: .03em; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin: 22px 0 8px; }
+  .tile { background: var(--surface); border-radius: 10px; padding: 14px 16px; }
+  .tile .big { font-size: 28px; font-weight: 650; line-height: 1.15; font-variant-numeric: tabular-nums; }
+  .tile .what { color: var(--muted); font-size: 14px; margin-top: 4px; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  @media (max-width: 760px) { .cols { grid-template-columns: 1fr; } }
+  .card { background: var(--surface); border-radius: 10px; padding: 4px 18px 12px; }
+  .card h3 { margin-top: 14px; }
+  .won h3::before { content: "+ "; color: var(--good); }
+  .lost h3::before { content: "\2212 "; color: var(--bad); }
+  .tag { display: inline-block; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 999px;
+         border: 1px solid var(--line); color: var(--muted); margin-left: 6px; vertical-align: 2px; }
+  .note { border-left: 3px solid var(--warn); padding: 6px 12px; background: var(--surface); border-radius: 0 8px 8px 0; }
+  ol.steps li { margin-bottom: 6px; }
+  .small { font-size: 14px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Collatz verifier: what changed since <code>main</code>, and what it cost</h1>
+<p class="sub">Branch <code>feat/certify-192</code>, the work developed on crambor against
+<code>main</code> at <code>0b228f8</code> (four stages of work on 2026-12-06) and ported onto <code>main</code> at <code>b4cd191</code>, so every file is under <code>cuda/</code>.
+Between those two commits <code>main</code> only moved the same files into <code>cuda/</code> and added CI and a Go placeholder, so the comparison holds for both.</p>
+
+<div class="tiles">
+  <div class="tile"><div class="big">checkable</div><div class="what">A run now leaves a certificate that independent code verifies. On <code>main</code> you have to trust the program.</div></div>
+  <div class="tile"><div class="big">3.6&ndash;3.9&times;</div><div class="what">faster GPU checker than its first version (N=52: about 70 min &rarr; 18 min)</div></div>
+  <div class="tile"><div class="big">2<sup>86</sup> &rarr; 2<sup>118</sup></div><div class="what">highest window a run can verify, so 2<sup>100</sup> is in range</div></div>
+  <div class="tile"><div class="big">~300</div><div class="what">outliers below 2<sup>100</sup> in total at cutoff 2<sup>187</sup>, each settled exactly in under 1 ms (about 2<sup>40</sup> at 2<sup>155</sup>)</div></div>
+</div>
+
+<h2>1. The idea in one paragraph</h2>
+<p>On <code>main</code>, the program searches every number in a window, prints a 32-bit hash of everything it computed, and lists the few
+starts that climb too high (the <em>cutoffs</em>). If the GPU, a sieve or a table were wrong, nothing outside the program would notice.
+The branch keeps that program and its results bit for bit. Alongside it, the program now writes a <strong>certificate</strong>: a compact
+record of <em>why</em> each number is fine. Two <strong>independent checkers</strong> verify it, one on the CPU and one on the GPU. They share no code with the program and
+test every claim with exact integer arithmetic. The checker was then made fast enough to run on real units, the arithmetic was widened
+to 192 bits so windows up to 2<sup>118</sup> work, and the hash was widened to 64 bits. A machine-checked proof pass found two real bugs
+in <code>main</code>'s GPU code, now fixed.</p>
+
+<h2>2. Main and the branch side by side</h2>
+<table>
+  <tr><th></th><th><code>main</code> (0b228f8)</th><th>This branch</th></tr>
+  <tr><td>What a run gives you</td><td>A 32-bit hash and a cutoff list. You trust the program, the GPU and the tables.</td>
+      <td>The same, plus (with <code>ARU_CERTIFY=1</code>) a certificate that a checker of under 900 lines verifies without trusting any of them.</td></tr>
+  <tr><td>Checking a run</td><td>Only by running it again, or by CPU spot checks of random batches (about 1 in 10,000).</td>
+      <td>GPU checker after every batch (<code>COLLATZ_CERT_GPU=1</code>), CPU checker <code>cert_check</code> for the structure (or for everything), receipts and a ledger for the frontier "every n &lt; X verified".</td></tr>
+  <tr><td>Fingerprint (hash)</td><td>32 bits: about 2 undetected faults expected over everything to 2<sup>100</sup> if 1 unit in 1,000 hits a silent fault.</td>
+      <td>64 bits. Its low 32 bits are exactly the old hash, so old reference values still compare. Expected escapes about 5&times;10<sup>&minus;10</sup>.</td></tr>
+  <tr><td>Highest window</td><td>2<sup>86</sup> (128-bit arithmetic)</td><td>2<sup>118</sup> with <code>ARU_WIDE=1</code> (192-bit solver, 192-bit checkers). Normal builds keep 2<sup>86</sup>.</td></tr>
+  <tr><td>Cutoff 2<sup>C</sup></td><td>C &le; 123</td><td>C &le; 123 normal; C &le; 187 in a wide build</td></tr>
+  <tr><td>Outliers (cut-off starts)</td><td><code>verify_cutoffs.py</code>, up to 72 bits</td><td><code>tools/replay_cutoffs.py</code>, any size; about 300 starts in total below 2<sup>100</sup> at C = 187</td></tr>
+  <tr><td>Known GPU bugs</td><td>Two in the guard <code>shard_below</code>. One is reachable with the production flags (C = 123, narrow jumps): it can fake a descent about once in 2<sup>32</sup> checkpoints between 2<sup>120</sup> and 2<sup>123</sup>.</td>
+      <td>Fixed. The 128-bit word code is proved with z3 (885 queries), and every hash is unchanged.</td></tr>
+  <tr><td>Hero runs (<code>hero_run.py</code>)</td><td>Windows to 2<sup>86</sup></td><td>Also windows to 2<sup>118</sup> with <code>build.wide = 1</code>. The plan, coordinator, worker and finalize handle the 16-byte cutoff records.</td></tr>
+  <tr><td>Storage of evidence to 2<sup>100</sup></td><td>Not designed</td><td>Designed and prototyped: about 2.2 GB of sampled Merkle entries (<code>receipt_archive.py</code>). Full certificates would be about 10<sup>26</sup> bytes.</td></tr>
+</table>
+
+<h2>3. Every change, in plain words</h2>
+
+<h3>A. Certificates <span class="tag">stage 1</span></h3>
+<p>New switch <code>ARU_CERTIFY=1</code> (<code>certify.hpp</code>, <code>CERTIFY.md</code>). While it runs, the program writes three kinds of record:</p>
+<ul>
+  <li><strong>Class records</strong>: "every number ending in these k bits is fine by rule X" (descent, PM or OEE), written wherever the CPU tree search prunes a branch.</li>
+  <li><strong>Prefix records</strong>: one per block of 1024 numbers sent to the GPU.</li>
+  <li><strong>Per-start words</strong>: for each number the GPU actually followed, how many steps until it closed.</li>
+</ul>
+<p>A number is "fine" if its path meets the path of a smaller number. By induction that proves the whole window, given everything below it.
+The run's hash and cutoff list are identical with and without certificates.</p>
+
+<h3>B. An independent CPU checker <span class="tag">stage 1</span></h3>
+<p><code>tools/cert_check.cpp</code> reads the certificate and checks three things. The records must tile the window exactly once, with no gaps and no overlaps. Every class record must hold, which it shows with an exact affine identity. Every one of the 1024 numbers in each prefix must close, by exact stepping. It knows nothing about the program's sieves or tables.
+It caught every deliberately broken build and every tampered certificate in the tests.</p>
+
+<h3>C. A GPU checker, then a fast one <span class="tag">stages 1&ndash;2</span></h3>
+<p><code>tools/cert_gpu.cuh</code> checks each batch's per-start words in GPU memory right after the batch, so the bulk of the certificate
+(97% of it) never has to be copied or stored. The first version re-derived every fact one step at a time and cost 40&ndash;90&times; the solve.
+The fast path (<code>cert_gpu_fast.inc</code>) accepts exactly the same numbers by exactly the same relations. It is faster because it:</p>
+<ul>
+  <li>tries a plain descent first, and runs the full search with merges only for the 3.5% that need it;</li>
+  <li>keeps all 32 lanes of a warp busy;</li>
+  <li>skips merge tests that provably cannot succeed;</li>
+  <li>uses its own jump table, built and self-tested at startup.</li>
+</ul>
+
+<h3>D. Storage, receipts and digests <span class="tag">stages 1&ndash;2</span></h3>
+<p><code>cert_check --receipt</code> writes a small JSON verdict. <code>cert_ledger.py</code> folds verdicts into a frontier, and <code>receipt_archive.py</code> folds unit "leaves" into Merkle roots with randomly sampled leaves kept.
+A new order-independent digest (<code>canonical2</code>, SHA-256 over records sorted by class) gives the same value however many threads wrote the stream, and it cannot be forged the way the first sum-based digest could.</p>
+
+<h3>E. 64-bit hash <span class="tag">stage 2</span></h3>
+<p>The hash is now the XOR of (n + 1) mod 2<sup>64</sup> over every checkpoint. The program prints a new <code>Complete hash64</code> line next to the old one, and every spot check compares all 64 bits.</p>
+
+<h3>F. Model check and two bug fixes <span class="tag">stage 2</span></h3>
+<p>z3 proved the 128-bit word code of the solver and the checker (885 queries plus about 3.6 million randomised cross-checks). It found that <code>shard_below</code>, the guard that decides when a cheaper 3-word jump is safe, looked at the wrong bits.
+That is <code>main</code>'s bug. The fix is one line, and the speed and every hash stay the same.</p>
+
+<h3>G. 160-bit, then 192-bit arithmetic <span class="tag">stages 3&ndash;4</span></h3>
+<ul>
+  <li><strong>Solver</strong> (<code>ARU_WIDE=1</code>): the step-3 state is 6 words (192 bits; <code>ARU_WIDE_BITS=160</code> keeps 5). Jumps use 3, 4 or all 6 words depending on the size of the value. The cutoff may be anything up to 2<sup>187</sup>. The CPU replay path uses 256-bit integers.</li>
+  <li><strong>Checkers</strong> (<code>CERT_WIDE=1</code>): both use a new 192-bit integer type (<code>tools/cert_u192.hpp</code>) that works on the GPU and the CPU, and accept windows up to 2<sup>118</sup>. A 128-bit checker refuses such a certificate instead of misreading it.</li>
+  <li><strong>Hero runs</strong>: <code>hero_run.py</code> has <code>build.wide</code>. It checks wide window bounds, reads 16-byte cutoff records, and refuses to mix wide and normal binaries in one run.</li>
+  <li><strong>Outliers</strong>: <code>tools/replay_cutoffs.py</code> follows every cut-off start with exact integers until it drops below itself, which settles it.</li>
+</ul>
+<p><strong>Why 192 bits is enough for 2<sup>100</sup>.</strong> A path climbs k bits above its start with probability of about 2<sup>&minus;(k+3)</sup>, as measured at 2<sup>100</sup>. Summed over every start below 2<sup>100</sup>, that gives about 2<sup>195&minus;C</sup> outliers:</p>
+<ul>
+  <li>about 2<sup>40</sup> with 160 bits (C = 155), far too many to settle one by one;</li>
+  <li>about 300 with 192 bits (C = 187).</li>
+</ul>
+<p>Wider types would gain nothing.</p>
+
+<h2>4. How it was checked</h2>
+<table>
+  <tr><th>Check</th><th>Result</th></tr>
+  <tr><td>Normal build unchanged</td><td>The machine code (PTX) is byte-identical to before the wide work, for the 72-bit unit and the 36-bit certify build. Every reference hash is reproduced.</td></tr>
+  <tr><td>Normal vs 160-bit vs 192-bit, below 2<sup>86</sup></td><td>Same 64-bit hash and same cutoff list: N=40 <code>74510A8BA2DED3FE</code>, N=52 <code>9B596ECB4777B5DC</code>.</td></tr>
+  <tr><td>160 vs 192 at 2<sup>100</sup></td><td>Identical. N=44, C=135: <code>546D80132CD4648D</code>, the same 59 cutoffs. N=44 and N=52 at C=155 also match. At C=187, N=52 has 0 cutoffs.</td></tr>
+  <tr><td>Near the top, 2<sup>117</sup> &minus; 2<sup>40</sup></td><td>Every batch was replayed on the CPU, with no disagreement, at C=155, 170 and 187. The one cutoff at C=187 is 2<sup>117</sup> &minus; 1, which peaks at 2<sup>188.1</sup>.</td></tr>
+  <tr><td>192-bit integer type</td><td>1,000,000 random and edge cases on the GPU and the CPU against Python integers: 0 mismatches. This test found two shift bugs in the first version, which were fixed.</td></tr>
+  <tr><td>Certificates at 2<sup>100</sup> and 2<sup>117</sup></td><td>The GPU and CPU checkers both ACCEPTED, with equal per-start counts:
+      <ul>
+        <li>N=36, C=187 at 2<sup>100</sup>;</li>
+        <li>N=40, C=125 at 2<sup>100</sup>: 4,269 cutoffs, each resolved;</li>
+        <li>N=40, C=150 at 2<sup>117</sup> &minus; 2<sup>40</sup>;</li>
+        <li>N=44, C=187 at 2<sup>100</sup>: 91.9 billion starts, GPU check.</li>
+      </ul>
+      The 128-bit checker refuses these certificates cleanly.</td></tr>
+  <tr><td>128-bit vs 192-bit CPU checker</td><td>On the same normal certificate the two reports are identical except for the time.</td></tr>
+  <tr><td>Tampered certificates</td><td>Every edit that made the certificate false was rejected, by the 192-bit checker at 2<sup>100</sup> (66 trials) as by the 128-bit one. The edits it accepted left the certificate still true (for example, a start that also closes by a merge one jump earlier). On the same normal certificate, the 128-bit and 192-bit checkers agree trial by trial (33 trials).</td></tr>
+  <tr><td>Outlier rate</td><td>At 2<sup>100</sup>, N=44: 67,862 cutoffs at C=125, 59 at C=135, 0 at C=145 and at C=155. This matches 2<sup>&minus;(k+3)</sup> per start. Every outlier descends when followed exactly.</td></tr>
+  <tr><td><code>hero_run.py</code>, wide, end to end</td><td>Works. With a normal build, the plan refuses 2<sup>100</sup>. With <code>build.wide = 1</code>:<ul><li>the check gate passes (a 2<sup>70</sup> sample at 2<sup>100</sup> with CPU replays);</li><li>26 windows of 2<sup>40</sup> at 2<sup>100</sup> run in 45 s of GPU time;</li><li>finalize gives the same hash and 4,269 cutoffs as a direct run and the certify build;</li><li><code>replay_cutoffs.py</code> settles each window's cutoffs in 0.1&ndash;0.25 s.</li></ul>This is at C = 125, chosen so that there are many cutoffs to exercise the path.</td></tr>
+</table>
+
+<h2>5. What we won and what we lost</h2>
+<div class="cols">
+  <div class="card won">
+    <h3>Trust that does not depend on the program</h3>
+    <p>A wrong sieve, table, kernel or GPU now shows up as a rejected certificate. All 6 deliberately broken builds were rejected, and so was every tampered certificate that had become false. The edits that passed left the certificate still true.</p>
+    <h3>A checker you can afford</h3>
+    <p>GPU checking went from 40&ndash;90&times; the solve to 6&ndash;24&times;, and the CPU checker needs about 2,700&times;. So every sampled unit can be fully checked, and a fraction of all units can be checked without large cost.</p>
+    <h3>Reach to 2<sup>100</sup> and beyond</h3>
+    <p>Windows up to 2<sup>118</sup>, with the same hash as the normal build wherever both apply. Outliers stay a few hundred in total and are settled exactly.</p>
+    <h3>Fewer silent errors</h3>
+    <p>The 64-bit hash makes undetected disagreement between two runs about 10<sup>9</sup> times less likely. Two real GPU bugs in <code>main</code> are fixed.</p>
+    <h3>A storage plan that fits</h3>
+    <p>Everything to 2<sup>100</sup> can be kept as about 2.2 GB of verifiable summaries instead of about 10<sup>26</sup> bytes of raw certificates.</p>
+  </div>
+  <div class="card lost">
+    <h3>Some speed, even without certificates</h3>
+    <p>The 64-bit hash costs 5&ndash;8% on a plain run (N=52: 35.4 s on <code>main</code>, 38.1 s now). The cost comes from carrying a second hash word per lane, not from the mixing. Writing a certificate costs about 8% more in the kernel.</p>
+    <h3>Checking is not free</h3>
+    <p>The fast GPU check still takes 6&ndash;24&times; as long as the solve. It also needs about 1.2 GB of GPU memory per batch, so only 1&ndash;2 batches fit side by side at 72 bits on a 16 GB card. In practice you check a sample of units, not all of them.</p>
+    <h3>Wide builds are slower</h3>
+    <p>192-bit arithmetic gives the same answers as the normal build, but takes longer, so it is only worth it above 2<sup>86</sup>:</p>
+    <ul>
+      <li>solve, N=52: 45.4 s against 38.1 s (+19%), or 53 s at 2<sup>100</sup>;</li>
+      <li>GPU check: 1.7&times; slower;</li>
+      <li>CPU checker: 4.5&times; slower (20.7 s against 4.6 s on the same certificate).</li>
+    </ul>
+    <h3>Outliers need their own step</h3>
+    <p>A wide run is only complete once its cut-off starts are replayed with <code>replay_cutoffs.py</code>. That is a few hundred starts in total, but it is one more thing to run and record.</p>
+    <h3>More code, more switches, more to trust</h3>
+    <p>The branch adds about 740 lines to the core files and about 4,600 lines of tools and documents, plus about 2,100 lines of model check. Of that, the 192-bit stage added 663 changed lines and 493 lines of new files. There are more build switches to get right (<code>ARU_CERTIFY</code>, <code>ARU_WIDE</code>, <code>ARU_WIDE_BITS</code>, <code>CERT_WIDE</code>). The GPU checker now joins the trust base: it is independent of the solver, but it is new code.</p>
+    <h3>Gaps, and distance from <code>main</code></h3>
+    <p>Wide builds have no stream-mode certificates, GPU expand or window shift. The work was developed against <code>0b228f8</code> and ported onto the <code>cuda/</code> layout for this pull request.</p>
+  </div>
+</div>
+
+<h2>6. Still open</h2>
+<ul>
+  <li>Certificates are not yet written in <code>hero_run.py</code>'s stream mode, with GPU expand, or with window shift in wide builds. Hero runs give the hash and cutoffs, not certificates.</li>
+  <li>Replicating units on a second GPU and comparing leaves, which is the only defence against a dishonest worker, is designed but not wired into <code>hero_run.py</code>.</li>
+  <li>The z3 proofs cover the 128-bit word code. The 192-bit code is covered by tests (exact cross-checks, CPU replays, a million-case differential test), not by proofs.</li>
+  <li>The port onto <code>cuda/</code> was rechecked on crambor (reference hashes); the full validation above ran on the pre-port tree, whose sources are the same files.</li>
+</ul>
+<p class="small">Sources: <code>CERTIFY.md</code>, <code>certify-report.md</code> and <code>CERTIFICATES_AND_STORAGE.md</code> (sections 1&ndash;11) in <code>cuda/</code>; validation logs on crambor in <code>out/t</code>, <code>out/t2</code> and <code>out/hero_w40</code>.</p>
+</main>
+</body>
+</html>
