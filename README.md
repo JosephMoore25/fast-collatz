@@ -11,6 +11,55 @@ One B200 covers 2^60 in 1.33 hours, and each extra bit costs about 1.87×.
 The CUDA verifier, benchmarks, and Python coordinator live in [`cuda/`](cuda/).
 Run `make` from the repository root to list build and validation targets.
 
+## Go API starter
+
+Build and run the HTTP/1.1 server locally with Go 1.27.4 or later.
+
+```bash
+make server
+./build/collatz-server
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+Open `http://127.0.0.1:8080/docs` for Swagger UI or fetch `/openapi.yaml` for
+the generated OpenAPI specification. Huma generates both from the typed routes
+registered on Go’s standard HTTP router. The Swagger UI page loads its assets from unpkg.
+
+Pass `-config server/config.example.yaml` to use the example, which listens on
+`localhost:5000`. Configuration precedence is built-in defaults, then YAML,
+then environment variables, then `-addr` for the listen address. Without a
+file, the server defaults to `127.0.0.1:8080`.
+
+| YAML field | Environment variable |
+| --- | --- |
+| `server.host`, `server.port` | `SERVER_HOST`, `SERVER_PORT` |
+| `server.{read_header,read,write,idle,shutdown}_timeout` | Corresponding `SERVER_…_TIMEOUT`, for example `SERVER_READ_TIMEOUT=15s` |
+| `database.url` | `DB_URL` |
+| `database.pool.max` | `DB_POOL_MAX` |
+
+Set `DB_URL` to enable PostgreSQL. The server opens the pool and checks the
+connection before accepting HTTP requests. It runs without a database when
+the URL is empty. Prefer supplying credentials through the environment.
+### PostgreSQL migrations
+
+Run Goose before starting the server against a new or existing database.
+Migration files live in `server/db/migrations/`. Add a new numbered file for
+each schema change and leave applied migrations intact.
+
+```bash
+go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
+GOOSE_DRIVER=postgres GOOSE_DBSTRING="$DB_URL" goose -dir server/db/migrations up
+```
+
+The first migration creates the `collatz` schema. It can also be applied to a
+database initialized with the old schema script.
+
+Server CI builds the Go code, runs unit tests, and lints PostgreSQL migrations
+with Squawk on pull requests and pushes to `main`. The integration job runs
+`goose up`, starts the server with `DB_URL`, and checks `/healthz`. Run the
+build and unit tests from `server/` with `go build ./...` and `go test ./...`;
+they require no PostgreSQL service.
+
 ## Standalone CUDA quick start
 
 You need CUDA 12.8 or later, a C++17 compiler, and Python 3.8+. The default

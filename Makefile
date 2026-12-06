@@ -1,5 +1,6 @@
 .DEFAULT_GOAL := help
 
+GO ?= go
 NVCC ?= nvcc
 ARCH ?= sm_120
 BITS ?= 28
@@ -12,10 +13,15 @@ quote = '$(subst ','"'"',$(1))'
 CUDA_KEY := $(word 1,$(shell printf '%s\n' $(call quote,$(NVCC) $(CUDA_OPTIONS)) | sha256sum))
 CUDA_BIN := $(BUILD)/cuda/$(CUDA_KEY)/collatz
 
-.PHONY: help cuda verify-gpu
+.PHONY: help server cuda verify-gpu
 help:
-	@printf '%s\n' 'make cuda         Build the standalone CUDA verifier' \
+	@printf '%s\n' 'make server       Build the Go HTTP server' \
+		'make cuda         Build the standalone CUDA verifier' \
 		'make verify-gpu   Compare a small CUDA run with the independent CPU reference'
+
+server:
+	mkdir -p "$(BUILD)"
+	cd server && $(GO) build -o "$(BUILD)/collatz-server" ./cmd/collatz-server
 
 cuda: $(CUDA_BIN)
 	ln -sfn "cuda/$(CUDA_KEY)/collatz" "$(BUILD)/collatz"
