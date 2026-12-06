@@ -44,10 +44,10 @@ For an existing PostgreSQL database, an operator can initialize the empty
 `collatz` schema with `psql "$DB_URL" -v ON_ERROR_STOP=1 -f server/db/init.sql`.
 
 Server CI builds the Go code, runs unit tests, and lints `server/db/*.sql`
-with Squawk on pull requests and pushes to `main`. Run the Go checks from
-`server/` with `go build ./...` and `go test ./...`. A future integration job
-can start PostgreSQL, apply the schema, and exercise the HTTP API through a
-worker.
+with Squawk on pull requests and pushes to `main`. A separate PostgreSQL
+integration job applies `server/db/init.sql`, starts the server with
+`DB_URL`, and checks `/healthz`. Run the build and unit tests from `server/`
+with `go build ./...` and `go test ./...`; they require no PostgreSQL service.
 
 ## Standalone CUDA quick start
 

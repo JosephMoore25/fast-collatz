@@ -34,3 +34,51 @@ jobs:
           node-version: '24'
       - name: Lint PostgreSQL SQL
         run: npx --yes squawk-cli@2.74.0 server/db/*.sql
+
+  postgres-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: collatz
+          POSTGRES_PASSWORD: collatz-test
+          POSTGRES_DB: collatz
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U collatz -d collatz"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: Apply PostgreSQL schema
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: docker exec -i "$POSTGRES_CONTAINER" psql -U collatz -d collatz -v ON_ERROR_STOP=1 < server/db/init.sql
+      - name: Check server health with PostgreSQL
+        working-directory: server
+        shell: bash
+        env:
+          DB_URL: postgresql://collatz:collatz-test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/collatz?sslmode=disable
+        run: |
+          go build -o "$RUNNER_TEMP/collatz-server" ./cmd/collatz-server
+          log="$RUNNER_TEMP/collatz-server.log"
+          "$RUNNER_TEMP/collatz-server" -addr 127.0.0.1:18080 > "$log" 2>&1 &
+          pid=$!
+          cleanup() {
+            status=$?
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            if (( status != 0 )); then cat "$log"; fi
+          }
+          trap cleanup EXIT
+          curl --fail --silent --show-error --retry 15 --retry-delay 1 \
+            --retry-connrefused --max-time 2 http://127.0.0.1:18080/healthz |
+            jq -e '.status == "ok"'
+          grep -Fq 'PostgreSQL pool ready' "$log"
