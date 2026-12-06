@@ -1,0 +1,35 @@
+max seed n over M = 2..62: 2^111.173 at M = 62
+[PROVED        ]     0.00s  4 START_MAX_BITS claim: step-3 entry values < 2^(86+36) = 2^122. Exact bound: n < 2^111.173 (M=62)  see logs/seed_bound_table.txt
+[PROVED        ]     0.00s  4 T^K(r) <= 3^f - 1 (r < 2^K), induction step on y = x+1 <= 2E (= 3^f 2^(K-i), K-i >= 1)
+[PROVED        ]     0.00s  4 CUTOFFPOWER <= 123 argument: pair<true> is exact for n + 1 <= floor(2^136/3^8) = 2^123.3203; callers give n + 1 <= 2^C (C <= 123) or seed n < 2^111.17  (3/2)^8 = 2^4.6797; C = 124 would allow n+1 = 2^124 > 2^123.320 (see mc_pair tightness)
+[PROVED        ]     0.00s  4 shard_checkpoint comment: (3/2)^16 = 656.84 <= 657 and 657 < 2^10  
+[PROVED        ]     0.00s  4 JUMP_GUARD comment: (3/2)^17 = 2^9.9444 < 2^9.95  exact: 3^17 * 2^(-17) * 2^(-10) < 2^(-0.05)
+[PROVED        ]     0.00s  4 jump_narrow_bits comment: 3^K (2^(G-K) + 1) <= 2^96 for K = 1..15 (G = 96 + K - width(3^K))  K=8:G=91, K=13:G=88, K=14:G=87, K=15:G=87
+[PROVED        ]     0.00s  4 shard72_gpu.cuh L3-4: THREEPOWEROFFSET(62) = 40, 3^55 = 2^87.173 < 2^88  
+C=97: guard<87> exact; narrow K8:no-build K9:no-build K10:no-build K11:no-build K12:no-build K13:no-build K14:exact K15:exact
+C=98: guard<88> exact; narrow K8:no-build K9:no-build K10:no-build K11:no-build K12:exact K13:exact K14:exact K15:exact
+C=99: guard<89> exact; narrow K8:no-build K9:no-build K10:no-build K11:exact K12:exact K13:exact K14:exact K15:exact
+C=100: guard<90> exact; narrow K8:no-build K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=101: guard<91> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=102: guard<92> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=103: guard<93> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=104: guard<94> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=105: guard<95> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=106: guard<96> WRONG (G=96: tests n.hi == 0); narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=107: guard<97> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=108: guard<98> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=109: guard<99> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=110: guard<100> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=111: guard<101> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=112: guard<102> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=113: guard<103> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=114: guard<104> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=115: guard<105> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=116: guard<106> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=117: guard<107> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=118: guard<108> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=119: guard<109> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:exact K15:exact
+C=120: guard<110> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:exact K13:exact K14:misses n>=2^119 K15:misses n>=2^119
+C=121: guard<111> exact; narrow K8:exact K9:exact K10:exact K11:exact K12:misses n>=2^120 K13:misses n>=2^120 K14:misses n>=2^119 K15:misses n>=2^119
+C=122: guard<112> exact; narrow K8:exact K9:exact K10:exact K11:misses n>=2^121 K12:misses n>=2^120 K13:misses n>=2^120 K14:misses n>=2^119 K15:misses n>=2^119
+C=123: guard<113> exact; narrow K8:exact K9:misses n>=2^122 K10:misses n>=2^122 K11:misses n>=2^121 K12:misses n>=2^120 K13:misses n>=2^120 K14:misses n>=2^119 K15:misses n>=2^119

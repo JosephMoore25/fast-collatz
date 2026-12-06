@@ -1,0 +1,22 @@
+checker differential test: 2128717 checks in 9.8 s
+  step: false <=> odd and 3x+1 >= 2^128                                    200000 checks      0 failures
+  step: x' == T(x)                                                         177432 checks      0 failures
+  ctz128 == tz (x != 0)                                                    199306 checks      0 failures
+  trailing_ones == trailing ones (x != 2^128-1)                            199968 checks      0 failures
+  mod_const<3>                                                             200000 checks      0 failures
+  mod_const<9>                                                             200000 checks      0 failures
+  mod_const<81>                                                            200000 checks      0 failures
+  ctz128(0) == 63 (documented, not 128)                                         1 checks      0 failures
+  inverse(d) * d == 1 mod 2^128                                                 3 checks      0 failures
+  far_bound == max(2n+1, ceil(9(n+1)/4)-1)                                 150000 checks      0 failures
+  x >= far => no merge                                                      30587 checks      0 failures
+  x >= max(2n+1, 9 floor(n/4)) => no merge                                  40477 checks      0 failures
+  closes_at == (x < n or some merge)                                       150000 checks      0 failures
+  merge_pm complete                                                         47169 checks      0 failures
+  merge_j2 sound: 1 <= n1 < n, T^2(n1) == x                                 12964 checks      0 failures
+  merge_j2 complete                                                         15188 checks      0 failures
+  merge_oee sound: 1 <= m < n, T^(l+1)(m) == T^(l+2)(x)                     18190 checks      0 failures
+  merge_oee complete (x < 2^120, odd run fits in 128 bits)                  68330 checks      0 failures
+  merge_pm sound: 1 <= y < n, T(y) == x                                     11229 checks      0 failures
+  preimage_ok sound: 1 <= m < n, T^j(m) == n                               109463 checks      0 failures
+  preimage_ok complete (n in a sieve class, 81 < n < 2^120)                 98410 checks      0 failures

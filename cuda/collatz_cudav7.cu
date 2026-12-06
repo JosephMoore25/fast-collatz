@@ -2,7 +2,8 @@
  Compile with something like
  "nvcc -std=c++17 -O3 -arch=sm_100 -o collatz_cudav7 collatz_cudav7.cu".
  Adjust -arch according to your GPU.
- Adjust MAXBITS and CUTOFFPOWER as appropriate. CUTOFFPOWER (-DARU_CUTOFF_BITS) must be in (96, 123].
+ Adjust MAXBITS and CUTOFFPOWER as appropriate. CUTOFFPOWER (-DARU_CUTOFF_BITS) must be in (96, 123]
+ (in (96, 187] with -DARU_WIDE=1).
  Run with "echo "3 2 2 9 1 0" | ./collatz_cudav7" for a complete calculation, or
  use one of the files cases_tiny, cases_small or cases_big. Simply run
  "head -n $i cases_small | tail -n 1 | ./collatz_cudav7" to run the i'th case.
@@ -81,6 +82,8 @@ using u128 = __uint128_t;
 #ifndef ARU_PREFIX_CHECK_EVERY
 #define ARU_PREFIX_CHECK_EVERY 64
 #endif
+// ARU_FORCE_SPOTCHECK=1: every worker replays its first batch on the CPU (as well as the
+// random ones). 2 (tests): every batch of the shard kernel is replayed.
 #ifndef ARU_FORCE_SPOTCHECK
 #define ARU_FORCE_SPOTCHECK 0
 #endif
@@ -128,6 +131,36 @@ using u128 = __uint128_t;
 #ifndef ARU_SHARD_POWER_LUT
 #define ARU_SHARD_POWER_LUT 0
 #endif
+// ARU_CERTIFY=1: write a certificate of the run for tools/cert_check.cpp (certify.hpp,
+// CERTIFY.md). Same hash and cutoffs. Needs the jump kernel with merge exits, the carry
+// kernel and 5-word records, and no GPU expand or stream mode.
+#ifndef ARU_CERTIFY
+#define ARU_CERTIFY 0
+#endif
+// ARU_WIDE=1: windows may end at 2^118 instead of 2^86 (START_MAX_BITS). Step 3 keeps n
+// in ARU_WIDE_BITS bits on the GPU (shard72_gpu.cuh: 192 by default, six words, or 160)
+// and in 256 bits on the CPU (wide_int.hpp), START_HIGH is 128 bits, and the cutoff may go
+// up to 2^(ARU_WIDE_BITS - 5): 2^187 at 192 bits, 2^155 at 160. Below 2^86, with the same
+// flags and cutoff, a wide build computes the same values, so it prints the same hash and
+// cutoffs. Only the fast shard kernel supports it: K-step jumps with merge exits, the carry
+// kernel, no window shift (its exit test is written for four words) and no GPU expand (its
+// seeds are 32-bit). Certificates are supported: the checkers are built 192-bit
+// (CERT_WIDE, tools/cert_u192.hpp) and accept windows ending at or below 2^118.
+//
+// Why 192: a start n whose path passes 2^C is cut off and must be followed separately
+// (exactly, on the CPU: tools/replay_cutoffs.py). A path rises k bits above its start with
+// probability about 2^-k (log2 of the value is a random walk whose tail exponent is 1);
+// measured at 2^100 the rate is 2^-(k+3) per start (59 per 2^44 starts at k = 35, 67,862 at
+// k = 25). Summed over every start below 2^100 that is about 2^(195 - C) cutoffs: some 2^40
+// at C = 155 (far too many to replay) but only some 300 at C = 187, each replayed in well
+// under a millisecond. CERTIFICATES_AND_STORAGE.md, section 11, has the measurements.
+#ifndef ARU_WIDE
+#define ARU_WIDE 0
+#endif
+#ifndef ARU_WIDE_BITS
+#define ARU_WIDE_BITS 192
+#endif
+static_assert(ARU_WIDE_BITS == 160 || ARU_WIDE_BITS == 192);
 // Pruning switches. The defaults reproduce the reference hashes in the README.
 // ARU_PRUNED=1 selects the validated pruned set (see README): 13-step jumps with merge
 // exits, lookahead B = 32 and the mod 81 preimage sieve, with 1024-thread blocks.
@@ -175,6 +208,13 @@ static_assert(ARU_LOOKAHEAD_WIDE_GROUPS <= 16);
 static_assert(ARU_JUMP_BITS == 0 || (ARU_JUMP_BITS >= 8 && ARU_JUMP_BITS <= 15));
 static_assert(!ARU_MERGE_EXITS || ARU_JUMP_BITS);
 static_assert(ARU_PREIMAGE_MOD == 9 || ARU_PREIMAGE_MOD == 81);
+static_assert(!ARU_WIDE || (ARU_SHARD_WORDS == 5 && ARU_SHARD_KERNEL == 2 && ARU_JUMP_BITS && ARU_MERGE_EXITS
+                             && !ARU_GPU_EXPAND && ARU_MAXBITS - 10 >= 22),
+              "ARU_WIDE needs the shard kernel with jumps and merge exits, 5-word records, N >= 32, "
+              "and no GPU expand");
+static_assert(!ARU_CERTIFY || (ARU_JUMP_BITS && ARU_MERGE_EXITS && ARU_SHARD_WORDS == 5 && !ARU_GPU_EXPAND
+                               && ARU_SHARD_KERNEL == 2),
+              "ARU_CERTIFY needs jumps with merge exits, 5-word records and no GPU expand");
 const u32 MAXBITS = ARU_MAXBITS;
 static_assert(!ARU_SHARD_WORDS || (!ARU_COMPACT_PREFIX && !ARU_LOOKAHEAD_ORDER));
 static_assert(!ARU_SHARD_WORDS || (ARU_SHARD_WORDS == 4 || ARU_SHARD_WORDS == 5 || ARU_SHARD_WORDS == 6
@@ -190,9 +230,22 @@ static_assert(ARU_SHARD_SLOTS > 0 && ARU_SHARD_CUTOFF_CAPACITY > 0);
 #define ARU_CUTOFF_BITS 100
 #endif
 const u32 CUTOFFPOWER = ARU_CUTOFF_BITS;
+#if ARU_WIDE
+#include "wide_int.hpp"
+// n lives in ARU_WIDE_BITS bits on the GPU; one odd run multiplies n + 1 by less than
+// 2^4.68 before the test, so C <= ARU_WIDE_BITS - 5. The CPU's 256 bits leave room to spare.
+static_assert(CUTOFFPOWER > 96 && CUTOFFPOWER <= ARU_WIDE_BITS - 5);
+using Wide = WideInt;
+const Wide LARGENUMBERCUTOFF = Wide(u32(1)) << CUTOFFPOWER;
+// Only the four-word kernels (not built in a wide build) read this; the wide kernel tests
+// the cutoff on the top two words (shard_cutoff in shard72_gpu.cuh).
+const u32 U32LARGENUMBERCUTOFF = CUTOFFPOWER < 128 ? (u32)1 << (CUTOFFPOWER % 32) : 0;
+#else
 static_assert(CUTOFFPOWER > 96 && CUTOFFPOWER <= 123);
+using Wide = u128;
 const u128 LARGENUMBERCUTOFF = (u128)1 << CUTOFFPOWER;
 const u32 U32LARGENUMBERCUTOFF = (u32)1 << (CUTOFFPOWER - 96);
+#endif
 // The widest lookahead; group g uses lookahead_bits(g) <= STEPSIZEINITIAL.
 const u32 STEPSIZEINITIAL = ARU_LOOKAHEAD_BITS;
 const u32 PREIMAGE_MOD = ARU_PREIMAGE_MOD;
@@ -212,7 +265,14 @@ const u32 COMPACT_HIGH_BIT = 31;
 const u32 COMPACT_BASE_MASK = (1u << COMPACT_HIGH_BIT) - 1;
 static_assert(!ARU_COMPACT_PREFIX || (PREFIX_DEPTH <= 41 && !ARU_LOOKAHEAD_ORDER));
 const u32 SAMPLED_PREFIXES = ARU_PREFIX_CHECK_EVERY ? 4 : 0;
-const u32 HASH_WORDS = HASHTABLESIZE + SAMPLED_PREFIXES;
+// The hash is the XOR of n + 1 mod 2^64 over every checkpoint of every candidate. Its low
+// 32 bits are the original 32-bit hash (the reference hashes in the README). On the GPU
+// each bucket and sample is two words: the low halves first (HASHTABLESIZE buckets, then
+// SAMPLED_PREFIXES samples), then the high halves in the same order from HASH_HI.
+using Hash = u64;
+const u32 HASH_HI = HASHTABLESIZE + SAMPLED_PREFIXES;
+const u32 HASH_WORDS = 2 * HASH_HI;
+static inline Hash hash_join(u32 lo, u32 hi) { return Hash(lo) | (Hash(hi) << 32); }
 const u32 SPOTCHECKFREQUENCY = 10000; // How often we run a check on the CPU
 
 constexpr u32 THREEPOWERSU32[17] = {1, 3, 9, 27, 81, 243, 729, 2187, 6561,
@@ -235,8 +295,17 @@ u128 THREEPOWERS[80]; // Initialised in main()
 // which is the same for every window; the suffix enters as a number (the seed, the limits,
 // the lookahead index, the preimage row), and those take the shifted value.
 u128 START = 0;
-u32 START_HIGH = 0; // S >> MAXBITSINITIAL
+#if ARU_WIDE
+// S + 2^MAXBITS <= 2^118: values entering step 3 stay below 2^(118 + 36) = 2^154, and one
+// odd run of at most 8 steps keeps them below 2^(C + 4.7) <= 2^ARU_WIDE_BITS until the
+// cutoff test.
+using StartHigh = u128;
+constexpr u32 START_MAX_BITS = 118;
+#else
+using StartHigh = u32;
 constexpr u32 START_MAX_BITS = 86; // S + 2^MAXBITS <= 2^86: values entering step 3 stay below 2^(86 + 36)
+#endif
+StartHigh START_HIGH = 0; // S >> MAXBITSINITIAL
 
 static std::string u128_hex(u128 v) {
     char text[40];
@@ -302,8 +371,18 @@ static void read_start() {
                 text, MAXBITSINITIAL, MAXBITS);
         std::exit(EXIT_FAILURE);
     }
+#if ARU_WIDE
+    // The kernel keeps h = suffix + START_HIGH < 2^(118 - M) <= 2^96 (M >= 22) in three
+    // words for the seed, and as a u128 for the limits (9 h 2^(M-2) < 2^122).
+    if ((s >> MAXBITS) >= (u128(1) << (START_MAX_BITS - MAXBITS)) - 1) {
+        fprintf(stderr, "COLLATZ_START=%s: the window must end at or below 2^%u\n", text, START_MAX_BITS);
+        std::exit(EXIT_FAILURE);
+    }
+    if (false) {
+#else
     if ((s >> MAXBITS) >= (u128(1) << (START_MAX_BITS - MAXBITS)) - 1
         || (s >> MAXBITSINITIAL) >= u128((1u << 28) - (1u << LASTBITS))) {
+#endif
         // The kernel keeps suffix + START_HIGH in 32 bits, and 9 times it for the 8 mod 9 limit.
         fprintf(stderr, "COLLATZ_START=%s: the window must end at or below 2^%u and 2^(N + 18)\n",
                 text, START_MAX_BITS);
@@ -316,7 +395,7 @@ static void read_start() {
     }
 #endif
     START = s;
-    START_HIGH = u32(s >> MAXBITSINITIAL);
+    START_HIGH = StartHigh(s >> MAXBITSINITIAL);
 }
 #define ONETHIRD 2863311531 // Inverse to 3 in the units of Z/(2^32)
 #define ONETHIRD64 0xAAAAAAAAAAAAAAABull // Inverse to 3 in the units of Z/(2^64)
@@ -324,6 +403,9 @@ static void read_start() {
 #define ctzu32 __builtin_ctz
 
 #include "prune_tables.cuh"
+#if ARU_CERTIFY
+#include "certify.hpp"
+#endif
 
 struct ShardPipeline;
 struct StreamUnit;
@@ -354,7 +436,7 @@ struct Task {
 // Per-worker state. Each host thread owns one, so workers share nothing mutable.
 struct PrecomputedData {
     std::array<std::vector<u32>, 16> bigpairvector2;
-    u32 complete_hash = 0;
+    Hash complete_hash = 0;
     u32 spot_check_count = 0;
     u64 prefix_check_count = 0;
     u64 batch_ordinal = 0;
@@ -402,6 +484,9 @@ struct PrecomputedData {
     // (GPU and CPU) this worker has retired since its last unit flush.
     std::vector<u32>* cutoff_sink = nullptr;
     u64 stream_prefixes = 0;
+#if ARU_CERTIFY
+    cert::Buffer cert; // this worker's certificate records (certify.hpp)
+#endif
     // The unit that batches submitted now belong to; each batch credits its own unit
     // when it retires, so a worker never waits for its pipeline at a unit boundary.
     StreamUnit* stream_owner = nullptr;
@@ -423,14 +508,15 @@ void precompute(PrecomputedData* data, u32* d_flat);
 u64 search1(u128 base, u32 sigfig, u32 threepower, PrefixValue number,
             u32 doubleeven, u32 numevens, PrecomputedData* data,
             u32* d_flat, u32* d_flatmod9sieve);
-u32 search2(u128 base, u32 threepower, u128 number, PrecomputedData* data, u32 bigindex);
-u32 search3(u128 base, u128 number, PrecomputedData* data);
+Hash search2(u128 base, u32 threepower, u128 number, PrecomputedData* data, u32 bigindex,
+             std::vector<u32>* survivors = nullptr);
+Hash search3(u128 base, Wide number, PrecomputedData* data, u32* steps_out = nullptr, u32* exit_out = nullptr);
 u64 launchkernel(PrecomputedData* data, u32 bigindex, u32* d_flat,
                  u32* d_flatmod9sieve, u32 threepower);
 
 #if ARU_STREAM_CAPABLE
 static void stream_batch_opened(StreamUnit* unit);
-static void stream_batch_retired(StreamUnit* unit, u32 hash, u64 prefixes, const std::vector<u32>& cutoffs,
+static void stream_batch_retired(StreamUnit* unit, Hash hash, u64 prefixes, const std::vector<u32>& cutoffs,
                                  u64 queued_checks);
 #endif
 #if ARU_SHARD_WORDS
@@ -596,6 +682,18 @@ int main() {
 #endif
     }
 
+#if ARU_CERTIFY
+    if (stream_mode) { fprintf(stderr, "ARU_CERTIFY does not support COLLATZ_STREAM\n"); return EXIT_FAILURE; }
+    cert::open(START);
+    {   // The case line "3 2 2 9 1 0" starts at n = 3 mod 4. The classes it leaves out
+        // close at once: n even gives T(n) = n/2 < n, n = 1 mod 4 gives T^2(n) = (3n+1)/4 < n.
+        const char* root = std::getenv("COLLATZ_CERT_ROOT");
+        if (!root || std::strcmp(root, "0") != 0) {
+            data.cert.leaf(1, 0, cert::RULE_DESCENT);
+            data.cert.leaf(2, 1, cert::RULE_DESCENT);
+        }
+    }
+#endif
     const bool report_cases = std::getenv("ARU_CASE_REPORT") != nullptr;
     // Root-local records require the root to remain fixed until retirement.
     const bool flush_cases = report_cases || ARU_SHARD_WORDS == 4;
@@ -627,7 +725,7 @@ int main() {
     u64 total_launches = 0;
     u64 total_spot_checks = 0;
     u64 total_expand_reruns = 0, total_overflow_leaves = 0, total_expand_leaves = 0;
-    u32 total_hash = 0;
+    Hash total_hash = 0;
     if (nthreads == 1) {
         size_t case_index = 0;
         for (const Task& c : cases) {
@@ -657,9 +755,10 @@ int main() {
                                 case_index, data.shard_gpu_prefixes, data.shard_cpu_prefixes, data.shard_retries);
                     }
                     fprintf(stderr, "Case %zu launches=%" PRIu64 " spot_checks=%u prefix_checks=%" PRIu64
-                                    " hash=%08X seconds=%.6f\n",
+                                    " hash=%08X seconds=%.6f hash64=%016llX\n",
                             case_index, launches, data.spot_check_count, data.prefix_check_count,
-                            data.complete_hash, std::chrono::duration<double>(Clock::now() - case_start).count());
+                            u32(data.complete_hash), std::chrono::duration<double>(Clock::now() - case_start).count(),
+                            (unsigned long long)data.complete_hash);
                 }
             }
             total_launches += launches;
@@ -669,6 +768,9 @@ int main() {
             total_spot_checks = data.spot_check_count;
             total_hash = data.complete_hash;
         }
+#if ARU_CERTIFY
+        data.cert.flush();
+#endif
 #if ARU_GPU_EXPAND
         total_expand_reruns = data.expand_reruns;
         total_overflow_leaves = data.expand_overflow_leaves;
@@ -690,6 +792,10 @@ int main() {
                     c.doubleeven, c.numevens, &collector, d_flat, d_flatmod9sieve);
         }
         fprintf(stderr, "Threads = %u. Tasks = %zu.\n", nthreads, tasks.size());
+#if ARU_CERTIFY
+        collector.cert.flush(); // the classes closed above the split depth
+        data.cert.flush();      // the root classes
+#endif
 
         std::vector<PrecomputedData> workers(nthreads);
         std::vector<u64> launches(nthreads, 0);
@@ -709,6 +815,9 @@ int main() {
                 }
                 launches[i] += finish_worker(w, d_flat, d_flatmod9sieve);
                 release_worker(w);
+#if ARU_CERTIFY
+                w.cert.flush();
+#endif
             });
         }
         for (auto& t : threads) t.join();
@@ -733,7 +842,8 @@ int main() {
 #endif
     if (!cases.empty()) {
         fprintf(stderr, "Number of kernel launches = %" PRIu64 ". Spot checks = %" PRIu64
-                        ". Complete hash = %X.\n", total_launches, total_spot_checks, total_hash);
+                        ". Complete hash = %X.\n", total_launches, total_spot_checks, u32(total_hash));
+        fprintf(stderr, "Complete hash64 = %016llX.\n", (unsigned long long)total_hash);
 #if ARU_GPU_EXPAND
         fprintf(stderr, "Expanded leaves = %" PRIu64 ", of which in the overflow segment = %" PRIu64
                         ". Expand batches rerun for room = %" PRIu64 ".\n",
@@ -741,9 +851,13 @@ int main() {
 #endif
     }
 
+    bool certificate_ok = true;
+#if ARU_CERTIFY
+    certificate_ok = cert::close();
+#endif
     CUDA_CHECK(cudaFree(d_flat));
     CUDA_CHECK(cudaFree(d_flatmod9sieve));
-    return cases.empty() ? EXIT_FAILURE : EXIT_SUCCESS;
+    return cases.empty() || !certificate_ok ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
 #if ARU_STREAM_MASKS
@@ -795,7 +909,7 @@ void compute_kernel(const u32* ARU_RESTRICT flat,
     u32 number0_3 = d_pairs[8 * idx + 7];
 
 #endif
-    u32 rolling_hash = 0;
+    u32 rolling_hash = 0, rolling_hash_hi = 0;
 
     u32 redmod9 = (base0_0 & 0x3FFFF) + (base0_0 >> 18)
               + 4 * (base0_1 & 0x3FFFF) + 4 * (base0_1 >> 18)
@@ -979,6 +1093,7 @@ void compute_kernel(const u32* ARU_RESTRICT flat,
         }
 #endif
         rolling_hash ^= num_0;
+        rolling_hash_hi ^= num_1;
 
         // Check if num < base (Descent Sieve):
         bool number_lt_base =
@@ -1035,11 +1150,13 @@ void compute_kernel(const u32* ARU_RESTRICT flat,
     exit_sequence:
     u32 slot = idx % HASHTABLESIZE;
     atomicXor(&hash[slot], rolling_hash);
+    atomicXor(&hash[HASH_HI + slot], rolling_hash_hi);
 #if ARU_PREFIX_CHECK_EVERY
     // Unsampled lanes skip this write. Empty sampled prefixes retain zero.
     const u32 sample_slot = idx - sample_first;
     if (sample_slot < sample_count) {
         hash[HASHTABLESIZE + sample_slot] = rolling_hash;
+        hash[HASH_HI + HASHTABLESIZE + sample_slot] = rolling_hash_hi;
     }
 #endif
 
@@ -1162,10 +1279,20 @@ u64 search1(u128 base, //n0
             u32* d_flat, // Reference to the BV_i bitvectors on the GPU
             u32* d_flatmod9sieve) { // Reference to the Mod 9 Preimage Sieve on the GPU
     // Induction sieve:
-    if (DENOMINATOR * threepower <= NUMERATOR * sigfig) { return 0; }
+    if (DENOMINATOR * threepower <= NUMERATOR * sigfig) {
+#if ARU_CERTIFY
+        data->cert.leaf(sigfig, u64(base), cert::RULE_DESCENT);
+#endif
+        return 0;
+    }
     // Mod 3 Preimage Sieve:
     if (numevens >= 2 && numevens % 2 == 0) {
-        if (NUMERATOR * (sigfig - 1) >= DENOMINATOR * (threepower - 1)) { return 0; }
+        if (NUMERATOR * (sigfig - 1) >= DENOMINATOR * (threepower - 1)) {
+#if ARU_CERTIFY
+            data->cert.leaf(sigfig, u64(base), cert::RULE_PM);
+#endif
+            return 0;
+        }
     }
 
     // In task-collection mode, record this subtree for a worker thread instead.
@@ -1201,7 +1328,13 @@ u64 search1(u128 base, //n0
         u32 bigindex = threepower - THREEPOWEROFFSET;
         if (bigindex >= 16) {
             if constexpr (MAXBITS == 72) ++data->shard_cpu_prefixes;
+#if ARU_CERTIFY
+            std::vector<u32> survivors;
+            data->complete_hash ^= search2(base, threepower, number, data, bigindex, &survivors);
+            data->cert.prefix(bigindex, u64(base), survivors.data(), u32(survivors.size()));
+#else
             data->complete_hash ^= search2(base, threepower, number, data, bigindex);
+#endif
             ++data->stream_prefixes;
             STREAM_PROGRESS.fetch_add(1, std::memory_order_relaxed);
             return 0;
@@ -1271,11 +1404,17 @@ u64 search1(u128 base, //n0
         u64 resR = 0;
         if (doubleeven < 2) { resR = search1(base | ((u128)1 << sigfig), sigfig + 1, threepower,
                            numberB/2 + 1,  doubleeven << 1, numevens + 1,      data, d_flat, d_flatmod9sieve); }
+#if ARU_CERTIFY
+        else data->cert.leaf(sigfig + 1, u64(base | ((u128)1 << sigfig)), cert::RULE_OEE);
+#endif
         return resL + resR;
     } else {
         u64 resL = 0;
         if (doubleeven < 2) { resL = search1(base,                       sigfig + 1, threepower,
                            numberA/2 + 1, doubleeven << 1, numevens + 1,       data, d_flat, d_flatmod9sieve); }
+#if ARU_CERTIFY
+        else data->cert.leaf(sigfig + 1, u64(base), cert::RULE_OEE);
+#endif
         u64 resR = search1(base | ((u128)1 << sigfig), sigfig + 1, threepower + 1,
                            numberB + numberB/2 ,(doubleeven | doubleinplay) & (~2), 0, data, d_flat, d_flatmod9sieve);
         return resL + resR;
@@ -1283,7 +1422,7 @@ u64 search1(u128 base, //n0
 }
 
 #if !ARU_SHARD_WORDS
-static u32 reference_prefix(PrecomputedData* data, u32 bigindex, u32 threepower, u32 index) {
+static Hash reference_prefix(PrecomputedData* data, u32 bigindex, u32 threepower, u32 index) {
     const u32* record = data->bigpairvector2[bigindex].data() + size_t(index) * PREFIX_WORDS;
 #if ARU_COMPACT_PREFIX
     const u128 base = u64(record[0]) | (u64(record[1] & COMPACT_BASE_MASK) << 32);
@@ -1297,7 +1436,7 @@ static u32 reference_prefix(PrecomputedData* data, u32 bigindex, u32 threepower,
 #endif
     const bool report_cutoffs = data->report_cutoffs;
     data->report_cutoffs = false;
-    const u32 hash = search2(base, threepower, number, data, bigindex);
+    const Hash hash = search2(base, threepower, number, data, bigindex);
     data->report_cutoffs = report_cutoffs;
     return hash;
 }
@@ -1369,32 +1508,33 @@ u64 launchkernel(PrecomputedData* data,
 
     CUDA_CHECK(cudaGetLastError());
 
-    u32 hash = 0;
+    Hash hash = 0;
     CUDA_CHECK(cudaMemcpy(h_hash, d_hash, sizeof(h_hash), cudaMemcpyDeviceToHost));
-    for (int i = 0; i < 256; i++) {
-        hash ^= h_hash[i];
+    for (u32 i = 0; i < HASHTABLESIZE; i++) {
+        hash ^= hash_join(h_hash[i], h_hash[HASH_HI + i]);
     }
     data->complete_hash ^= hash;
 
     for (u32 sample = 0; sample < sample_count; ++sample) {
         const u32 index = sample_first + sample;
-        const u32 cpu_hash = reference_prefix(data, bigindex, threepower, index);
-        const u32 gpu_hash = h_hash[HASHTABLESIZE + sample];
+        const Hash cpu_hash = reference_prefix(data, bigindex, threepower, index);
+        const Hash gpu_hash = hash_join(h_hash[HASHTABLESIZE + sample], h_hash[HASH_HI + HASHTABLESIZE + sample]);
         if (cpu_hash != gpu_hash) {
-            fprintf(stderr, "Prefix spot check failed for group %u, prefix %u: CPU=%08X GPU=%08X\n",
-                    bigindex, index, cpu_hash, gpu_hash);
+            fprintf(stderr, "Prefix spot check failed for group %u, prefix %u: CPU=%016llX GPU=%016llX\n",
+                    bigindex, index, (unsigned long long)cpu_hash, (unsigned long long)gpu_hash);
             std::exit(EXIT_FAILURE);
         }
     }
     data->prefix_check_count += sample_count;
 
     if ((ARU_FORCE_SPOTCHECK && data->spot_check_count == 0) || data->dis(data->gen) == 1) {
-        u32 cpu_hash = 0;
+        Hash cpu_hash = 0;
         for (u32 i = 0; i < threads_needed; ++i) {
             cpu_hash ^= reference_prefix(data, bigindex, threepower, i);
         }
         if (hash != cpu_hash) {
-            fprintf(stderr, "Whole-batch spot check failed: CPU=%08X GPU=%08X\n", cpu_hash, hash);
+            fprintf(stderr, "Whole-batch spot check failed: CPU=%016llX GPU=%016llX\n",
+                    (unsigned long long)cpu_hash, (unsigned long long)hash);
             std::exit(EXIT_FAILURE);
         }
         data->spot_check_count += 1;
@@ -1414,7 +1554,11 @@ u64 launchkernel(PrecomputedData* data,
 // A cutoff start found on the CPU: to the stream sink, or as hex on stdout.
 static void report_cpu_cutoff(PrecomputedData* data, u128 base) {
     if (data->cutoff_sink) {
+#if ARU_WIDE
+        data->cutoff_sink->insert(data->cutoff_sink->end(), {u32(base), u32(base >> 32), u32(base >> 64), u32(base >> 96)});
+#else
         data->cutoff_sink->insert(data->cutoff_sink->end(), {u32(base), u32(base >> 32), u32(base >> 64)});
+#endif
     } else {
         printf("%lX%016lX\n", (u64)(base >> 64), (u64)base);
     }
@@ -1423,15 +1567,16 @@ static void report_cpu_cutoff(PrecomputedData* data, u128 base) {
 // search2 and search3 do the same as compute_kernel in the case where
 // threepower is too big for our 16 precomputed bitvectors. This case
 // is rare. We also use these for spot checking the hash.
-u32 search2(u128 base, u32 threepower, u128 number, PrecomputedData* data, u32 bigindex) {
-    u32 hash = 0;
+Hash search2(u128 base, u32 threepower, u128 number, PrecomputedData* data, u32 bigindex,
+             std::vector<u32>* survivors) {
+    Hash hash = 0;
     isize redmod9 = u64(base % PREIMAGE_MOD); // the rows already allow for START
 
 
     for (isize a = 0; a < LASTBITSTEPS; a++) {
         u32 temp = TABLES.mod9sieve[redmod9][a];
         if (bigindex < 16) {
-            const u64 index = (TABLES.magicnumbers[bigindex] * u64(number) + START_HIGH) & lookahead_mask(bigindex);
+            const u64 index = (TABLES.magicnumbers[bigindex] * u64(number) + u64(START_HIGH)) & lookahead_mask(bigindex);
             const u32 offset = index % 32;
             const u32* bv = TABLES.bv(bigindex);
             if (offset == 0) {
@@ -1444,7 +1589,16 @@ u32 search2(u128 base, u32 threepower, u128 number, PrecomputedData* data, u32 b
             u128 highbits = 32 * a + ctzu32(temp) + START_HIGH;
             temp &= temp-1;
             // Pair p = { base + (highbits << MAXBITSINITIAL), number + (highbits * THREEPOWERS[threepower]), };
-            hash ^= search3(base + (highbits << MAXBITSINITIAL), number + (highbits * THREEPOWERS[threepower]), data);
+            if (survivors) {
+                u32 steps = 0, code = 0;
+                hash ^= search3(base + (highbits << MAXBITSINITIAL),
+                                Wide(number) + Wide(highbits) * Wide(THREEPOWERS[threepower]), data, &steps, &code);
+                survivors->push_back(u32(highbits - START_HIGH) | (code << 10)
+                                     | (std::min(steps, (1u << 19) - 1) << 13));
+                continue;
+            }
+            hash ^= search3(base + (highbits << MAXBITSINITIAL),
+                            Wide(number) + Wide(highbits) * Wide(THREEPOWERS[threepower]), data);
         }
     }
 
@@ -1463,14 +1617,20 @@ u32 search2(u128 base, u32 threepower, u128 number, PrecomputedData* data, u32 b
 // For s >= 64 the three limits are ordered s - 1 < 2 s + 1 < 9 floor(s / 4), so taking
 // the largest one that applies is the same as testing each. With window pruning, the
 // next residue also certifies dips inside the upcoming jump (see build_jump_table).
-u32 search3(u128 base, u128 number, PrecomputedData* data) {
-    u32 hash = 0;
-    u128 n = number - 1;
-    const u128 descent = base - 1;
+Hash search3(u128 base, Wide number, PrecomputedData* data, u32* steps_out, u32* exit_out) {
+    Hash hash = 0;
+    u32 steps = 0, code = 0; // the certificate's step count and exit (certify.hpp)
+    auto finish = [&] {
+        if (steps_out) *steps_out = steps;
+        if (exit_out) *exit_out = code;
+        return hash;
+    };
+    Wide n = number - 1;
+    const Wide descent = Wide(base - 1);
     const bool merge = ARU_MERGE_EXITS && base >= 64;
 #if !ARU_WINDOW_SHIFT
-    const u128 oee_limit = merge ? 2 * base + 1 : descent;
-    const u128 j2_limit = merge ? 9 * (base >> 2) : descent;
+    const Wide oee_limit = merge ? Wide(2 * base + 1) : descent;
+    const Wide j2_limit = merge ? Wide(9 * (base >> 2)) : descent;
 #endif
     u32 e = TABLES.jump[u32(n) & JUMP_MASK];
     while (true) {
@@ -1481,34 +1641,38 @@ u32 search3(u128 base, u128 number, PrecomputedData* data) {
                 if (n + 1 >= LARGENUMBERCUTOFF) {
                     if (data->report_cutoffs) report_cpu_cutoff(data, base);
                     n = 1;
+                    code = 4; // cert::EXIT_CUTOFF
                 }
                 u32 b = ctzu32((u32)n | (1ul << 31));
                 n >>= b;
+                steps += a + b;
             }
-            hash ^= (u32)(n + 1);
+            hash ^= Hash(n + 1);
             e = TABLES.jump[u32(n) & JUMP_MASK];
-            if (n < descent) return hash;
+            if (n < descent) return finish();
             continue;
         }
         n = (n >> JUMP_K) * THREEPOWERSU32[jump_odd(e)] + jump_value(e);
-        hash ^= (u32)(n + 1);
+        steps += JUMP_K;
+        hash ^= Hash(n + 1);
         const u32 next = TABLES.jump[u32(n) & JUMP_MASK];
 #if ARU_WINDOW_SHIFT
         const u32 q = merge ? window_shift(e, next) : 0;
         e = next;
-        if ((n >> q) < descent) return hash;
+        if ((n >> q) < descent) { if (code != 4) code = q ? 3 : 0; return finish(); }
 #else
-        u128 limit = descent;
-        if (next & JUMP_OEE) limit = oee_limit;
-        if (e & JUMP_J2) limit = j2_limit;
+        Wide limit = descent;
+        u32 kind = 0;
+        if (next & JUMP_OEE) { limit = oee_limit; kind = merge ? 2 : 0; }
+        if (e & JUMP_J2) { limit = j2_limit; kind = merge ? 1 : 0; }
         e = next;
-        if (n < limit) return hash;
+        if (n < limit) { if (code != 4) code = kind; return finish(); }
 #endif
     }
 }
 #else
-u32 search3(u128 base, u128 number, PrecomputedData* data) {
-    u32 hash = 0;
+Hash search3(u128 base, Wide number, PrecomputedData* data, u32*, u32*) {
+    Hash hash = 0;
     while (true) {
         u32 a = ctzu32((u32)number | (1u << 8));
         number = THREEPOWERSU32[a] * (number >> a);
@@ -1534,7 +1698,7 @@ u32 search3(u128 base, u128 number, PrecomputedData* data) {
         b = ctzu32((u32)number | (1ul << 31));
         number = (number >> b) + 1;
 
-        hash ^= (u32)number;
+        hash ^= Hash(number);
 
         if (number < base) { return hash; }
     }

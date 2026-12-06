@@ -1,0 +1,44 @@
+[PROVED        ]     0.00s  5 step: returns false <=> (x odd and 3x+1 >= 2^128)
+[PROVED        ]     0.01s  5 step: returns true => x' == T(x) exactly
+[PROVED        ]     0.06s  5 ctz128(x) == trailing zeros, x != 0
+[COUNTEREXAMPLE]     0.00s  5 ctz128(0) (informative: returns 63, not 128)
+      ctz128(0) = 0x3f
+[PROVED        ]     0.06s  5 trailing_ones(x) == trailing ones, x != 2^128-1
+[PROVED        ]     0.06s  5 mod_const<3>(x) == x mod 3
+[PROVED        ]     0.08s  5 mod_const<9>(x) == x mod 9
+[PROVED        ]     0.23s  5 mod_const<81>(x) == x mod 81
+[PROVED        ]     0.00s  5 inverse(3) (7 Newton steps, host) * 3 == 1 mod 2^128 [inv = 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab]  exact u128 arithmetic
+[PROVED        ]     0.00s  5 inverse(9) (7 Newton steps, host) * 9 == 1 mod 2^128 [inv = 0x38e38e38e38e38e38e38e38e38e38e39]  exact u128 arithmetic
+[PROVED        ]     0.00s  5 inverse(81) (7 Newton steps, host) * 81 == 1 mod 2^128 [inv = 0x948b0fcd6e9e06522c3f35ba781948b1]  exact u128 arithmetic
+[PROVED        ]     0.17s  5 Newton lemma: dx = 1 + 8t => dx(2-dx) - 1 = -(K t)^2 divisible by K^2 (K=8)
+[PROVED        ]     0.56s  5 Newton lemma: dx = 1 + 64t => dx(2-dx) - 1 = -(K t)^2 divisible by K^2 (K=64)
+[PROVED        ]     1.26s  5 Newton lemma: dx = 1 + 4096t => dx(2-dx) - 1 = -(K t)^2 divisible by K^2 (K=4096)
+[PROVED        ]     0.05s  5 Newton lemma: dx = 1 + 16777216t => dx(2-dx) - 1 = -(K t)^2 divisible by K^2 (K=16777216)
+[PROVED        ]     0.00s  5 Newton lemma: dx = 1 + 281474976710656t => dx(2-dx) - 1 = -(K t)^2 divisible by K^2 (K=281474976710656)
+[PROVED        ]     0.00s  5 Newton lemma: dx = 1 + 79228162514264337593543950336t => dx(2-dx) - 1 = -(K t)^2 divisible by K^2 (K=79228162514264337593543950336)
+[PROVED        ]     0.03s  5 far_bound: no wrap, far == max(2n+1, ceil(9(n+1)/4) - 1)
+[COUNTEREXAMPLE]     0.00s  5 far_bound wraps just above the domain (informative)
+      n = 0x1c71c71c71c71c71c71c71c71c71c71c
+      b = 0x1
+[PROVED        ]     3.00s  5 far_bound: x >= far(n) => merge_pm, merge_j2, merge_oee all false (skip loses nothing)
+[PROVED        ]     0.02s  5 far_bound: x >= far => 2x-1 >= 3n, x-1 >= 2n, 4(x+1) >= 9(n+1)
+[PROVED        ]     0.10s  5 preimage_ok branch 0 (back=1) true => 1 <= m < n and T^1(m) == n
+[PROVED        ]    17.92s  5 preimage_ok branch 1 (back=3) true => 1 <= m < n and T^3(m) == n
+[PROVED        ]    46.91s  5 preimage_ok branch 2 (back=6) true => 1 <= m < n and T^6(m) == n
+[PROVED        ]   393.81s  5 preimage_ok accepts every n = 2 mod 3, 3 < n < 2^120 (completeness)
+[TIMEOUT       ]   600.01s  5 preimage_ok accepts every n = 4 mod 9, 9 < n < 2^120 (completeness)   <-- differs from expectation
+[TIMEOUT       ]   600.06s  5 preimage_ok accepts every n = 10 mod 81, 81 < n < 2^120 (completeness)   <-- differs from expectation
+[PROVED        ]     0.16s  5 merge_pm true => 1 <= y < n and T(y) == x
+[PROVED        ]     0.30s  5 merge_j2 true => 1 <= n1 < n and T^2(n1) == x
+[PROVED        ]     0.24s  5 merge_oee true (l=1) => 1 <= m < n and T^(l+1)(m) == T^(l+2)(x)
+[PROVED        ]     1.41s  5 merge_oee true (l=2) => 1 <= m < n and T^(l+1)(m) == T^(l+2)(x)
+[PROVED        ]     8.26s  5 merge_oee true (l=3) => 1 <= m < n and T^(l+1)(m) == T^(l+2)(x)
+[PROVED        ]    21.26s  5 merge_oee true (l=4) => 1 <= m < n and T^(l+1)(m) == T^(l+2)(x)
+[PROVED        ]    28.47s  5 merge_oee true (l=5) => 1 <= m < n and T^(l+1)(m) == T^(l+2)(x)
+[PROVED        ]    31.79s  5 merge_oee true (l=6) => 1 <= m < n and T^(l+1)(m) == T^(l+2)(x)
+[PROVED        ]    54.56s  5 merge_oee true (l=7) => 1 <= m < n and T^(l+1)(m) == T^(l+2)(x)
+[PROVED        ]    55.33s  5 merge_oee true (l=8) => 1 <= m < n and T^(l+1)(m) == T^(l+2)(x)
+[PROVED        ]    87.06s  5 merge_oee true (l=9) => 1 <= m < n and T^(l+1)(m) == T^(l+2)(x)
+[PROVED        ]   104.47s  5 merge_oee true (l=10) => 1 <= m < n and T^(l+1)(m) == T^(l+2)(x)
+[PROVED        ]    66.13s  5 merge_oee true (l=11) => 1 <= m < n and T^(l+1)(m) == T^(l+2)(x)
+[PROVED        ]     0.01s  5 merge_oee prefix: x odd, x >= 3, m = x>>1 < n => 1 <= m = (x-1)/2 < n

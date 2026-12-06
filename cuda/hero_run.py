@@ -104,6 +104,19 @@ def pow2(x):
 # The window start S, as COLLATZ_START reads it (collatz_cudav7.cu, read_start()).
 START_MAX_BITS = 86      # S + 2^N <= 2^86: the cutoff guard's proof covers step-3 values up to 2^(86+36)
 START_HIGH_LIMIT = (1 << 28) - 1024   # S >> (N - 10) is kept in 32 bits, and 9 (suffix + it) must fit
+WIDE_START_MAX_BITS = 118  # build.wide: S + 2^N <= 2^118, START_HIGH in 128 bits (collatz_cudav7.cu, read_start)
+
+
+def wide_bits(text):
+    """build.wide -> 0 (normal build), 160 or 192 (ARU_WIDE=1 with ARU_WIDE_BITS)."""
+    t = str(text or "0").strip().lower()
+    if t in ("0", "no", "false", "off", ""):
+        return 0
+    if t in ("1", "yes", "true", "on", "192"):
+        return 192
+    if t == "160":
+        return 160
+    raise ValueError("build.wide must be 0, 1 (= 192), 160 or 192, not %r" % text)
 
 
 def parse_start(text):
@@ -119,13 +132,24 @@ def parse_start(text):
     return total
 
 
-def check_start(start, bits):
-    """None if a binary for 2^bits can verify [start, start + 2^bits), else why not."""
+def check_start(start, bits, wide=0):
+    """None if a binary for 2^bits (wide: an ARU_WIDE build) can verify [start, start + 2^bits),
+    else why not. The same tests as read_start() in collatz_cudav7.cu."""
     if start % (1 << (bits - 10)):
         return "the start must be a multiple of 2^%d (= 2^(N - 10))" % (bits - 10)
+    if wide:
+        if start >> bits >= (1 << (WIDE_START_MAX_BITS - bits)) - 1:
+            return "the window must end at or below 2^%d (wide build)" % WIDE_START_MAX_BITS
+        return None
     if start + (1 << bits) >= 1 << START_MAX_BITS or start >> (bits - 10) >= START_HIGH_LIMIT:
-        return "the window must end below 2^%d and 2^(N + 18)" % START_MAX_BITS
+        return "the window must end below 2^%d and 2^(N + 18) (build.wide = 1 reaches 2^%d)" % (
+            START_MAX_BITS, WIDE_START_MAX_BITS)
     return None
+
+
+def cutoff_record_bytes(rules):
+    """Bytes per cutoff start in a binary's D blocks: 16 for wide builds (-WIDE in its rules)."""
+    return 16 if "-WIDE" in (rules or "") else 12
 
 
 def split_rules(rules):
@@ -269,7 +293,11 @@ def cmd_plan(args):
         start = parse_start(args.start)
     except ValueError as e:
         sys.exit("run.start: %s" % e)
-    why = check_start(start, args.bits)
+    try:
+        wide = wide_bits(args.cfg.get("build", "wide"))
+    except ValueError as e:
+        sys.exit(str(e))
+    why = check_start(start, args.bits, wide)
     if why:
         sys.exit("run.start = %s: %s" % (hex_log2(start), why))
     sys.setrecursionlimit(10000)
@@ -354,6 +382,7 @@ def cmd_plan(args):
         "domain": str(domain), "domain_log2": math.log2(domain),
         "units_sha256": hashlib.sha256(text.encode()).hexdigest(),
         "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "wide": wide,  # build.wide: windows may reach 2^118, cutoff records are 16 bytes
     }
     write_atomic(os.path.join(args.run_dir, "plan.json"), json.dumps(plan, indent=2) + "\n")
     if args.cfg.path or args.cfg.sets:
@@ -410,6 +439,7 @@ class Coordinator:
                 sys.exit("units.txt does not match plan.json")
         self.U = len(self.cases)
         self.bits = self.plan["bits"]
+        self.wide = self.plan.get("wide", 0)
         self.S = int(self.plan.get("start", "0"))
         self.total = self.plan["total_prefixes"]   # per window
         self.events = open(os.path.join(self.run_dir, "events.log"), "a")
@@ -518,7 +548,7 @@ class Coordinator:
         if self.draining:
             return {"units": [], "drain": True}
         if not self.pending:
-            why = check_start(self.window_start(self.next_window), self.bits)
+            why = check_start(self.window_start(self.next_window), self.bits, self.wide)
             if why:
                 if not self.at_limit:
                     self.at_limit = True
@@ -664,6 +694,11 @@ class Coordinator:
                 return
             # The rules without the window start: each result carries its binary's start.
             rules = split_rules(hello["rules"])[0]
+            if bool(self.wide) != ("-WIDE" in rules):
+                await self.send(writer, {"ok": False, "error": "binary rules %s: the plan is for %s builds"
+                                         % (rules, "wide" if self.wide else "normal (not wide)")})
+                self.event("refused %s: rules %s, plan wide=%s" % (hello["worker"], rules, self.wide))
+                return
             if self.rules is None:
                 self.rules = rules
                 write_atomic(self.rules_path, self.rules + "\n")
@@ -1039,6 +1074,7 @@ class GpuWorker(threading.Thread):
     def read_binary(self, proc, gen):
         out = proc.stdout
         start = -1   # the start this binary reports (in its rules), sent with each result
+        rec = 12     # bytes per cutoff start (16 for a wide build, from its rules)
         try:
             while True:
                 line = out.readline()
@@ -1049,8 +1085,8 @@ class GpuWorker(threading.Thread):
                 if tag == "D":
                     unit, h, p, c, sec = int(fields[1]), fields[2], int(fields[3]), int(fields[4]), float(fields[5])
                     payload = b""
-                    while len(payload) < 12 * c:
-                        chunk = out.read(12 * c - len(payload))
+                    while len(payload) < rec * c:
+                        chunk = out.read(rec * c - len(payload))
                         if not chunk:
                             raise EOFError("truncated cutoff block")
                         payload += chunk
@@ -1061,6 +1097,7 @@ class GpuWorker(threading.Thread):
                 elif tag == "R":
                     ready = dict(f.split("=", 1) for f in fields[1:])
                     start = split_rules(ready.get("rules"))[1]
+                    rec = cutoff_record_bytes(ready.get("rules"))
                     self.events.put(("ready", gen, ready))
                 else:
                     self.events.put(("garbage", gen, line[:200]))
@@ -1472,8 +1509,10 @@ def cmd_finalize(args):
                 data = blob.read(e["n"])
                 if len(data) != e["n"] or hashlib.sha256(data).hexdigest()[:16] != e.get("d", hashlib.sha256(data).hexdigest()[:16]):
                     sys.exit("cutoffs.bin does not match the journal for unit %d" % u)
-                for i in range(0, len(data), 12):
-                    lo, mid, hi = (int.from_bytes(data[i + 4 * j:i + 4 * j + 4], "little") for j in range(3))
+                rec = 16 if plan.get("wide") else 12
+                for i in range(0, len(data), rec):
+                    v = int.from_bytes(data[i:i + rec], "little")
+                    lo, mid, hi = v & 0xFFFFFFFF, (v >> 32) & 0xFFFFFFFF, v >> 64
                     if args.sort:
                         starts.append((hi, mid, lo))
                     else:
@@ -1508,7 +1547,8 @@ CONFIG_DEFAULTS = collections.OrderedDict([
     ("build", collections.OrderedDict([
         ("arch", "auto"), ("nvcc", "auto"), ("lookahead", "32"), ("wide_groups", "16"), ("narrow_bits", ""),
         ("jump", "13"), ("cutoff", "123"), ("merge", "1"), ("window_shift", "0"), ("preimage_mod", "81"), ("fast", "yes"),
-        ("unroll", ""), ("jump_wide", "0"), ("block_threads", ""), ("gpu_expand", "0"), ("extra", "")])),
+        ("unroll", ""), ("jump_wide", "0"), ("block_threads", ""), ("gpu_expand", "0"), ("wide", "0"),
+        ("extra", "")])),
     ("node", collections.OrderedDict()),
     ("coordinator", collections.OrderedDict()),
     ("sweep", collections.OrderedDict([
@@ -1736,6 +1776,16 @@ class BuildSpec:
             raise ValueError("window_shift must be between 0 and 7")
         if self.window_shift:
             self.rules += "-W%d" % self.window_shift
+        # build.wide: windows up to 2^118 and a cutoff up to 2^(width - 5) (collatz_cudav7.cu).
+        self.wide = wide_bits(s.get("wide"))
+        if self.wide:
+            m["ARU_WIDE"] = "1"
+            m["ARU_WIDE_BITS"] = str(self.wide)
+            if not 96 < c <= self.wide - 5:
+                raise ValueError("build.cutoff must be in (96, %d] for a %d-bit wide build" % (self.wide - 5, self.wide))
+            self.rules += "-WIDE"  # as stream_rules()
+        elif not 96 < c <= 123:
+            raise ValueError("build.cutoff must be in (96, 123] (build.wide = 1 allows up to 187)")
         self.macros = m
         ident = json.dumps([self.arch, [(k2, v) for k2, v in m.items() if k2 != "ARU_MAXBITS"], self.raw,
                             source_digest()])
@@ -1891,7 +1941,7 @@ def sample_env(cfg, bits):
         start = parse_start(cfg.get("run", "start"))
     except ValueError as e:
         sys.exit("run.start: %s" % e)
-    why = check_start(start, bits)
+    why = check_start(start, bits, wide_bits(cfg.get("build", "wide")))
     if why:
         sys.exit("run.start = %s for the 2^%d sample: %s" % (hex_log2(start), bits, why))
     return {"COLLATZ_START": str(start)}, start
@@ -2127,9 +2177,16 @@ def cmd_check(args):
 
     bins = build_all(small_specs + [sample_spec, sample_forced], os.path.join(out, "bin"))
     failed = [str(b) for b in bins.values() if isinstance(b, BuildError)]
-    ref = os.path.join(out, "ref_check-C%d-W%d" % (spec.rule_args[6], spec.window_shift))
+    # tools/ref_check.cpp is 128-bit (cutoff <= 123). The reference runs start at 0 with N <= 40,
+    # where no path comes near 2^113, so a wide build's cutoff (and guard) cannot change its
+    # hash there: the reference at C = 123 must give the same hash.
+    ref_c = min(spec.rule_args[6], 123)
+    if ref_c != spec.rule_args[6]:
+        log("check: reference with cutoff 2^%d for the wide build's 2^%d (no reference path comes near either)"
+            % (ref_c, spec.rule_args[6]))
+    ref = os.path.join(out, "ref_check-C%d-W%d" % (ref_c, spec.window_shift))
     r = subprocess.run([os.environ.get("CXX", "g++"), "-O2", "-std=c++17", "-pthread",
-                        "-DREF_CUTOFF_BITS=%d" % spec.rule_args[6], "-DARU_WINDOW_SHIFT=%d" % spec.window_shift,
+                        "-DREF_CUTOFF_BITS=%d" % ref_c, "-DARU_WINDOW_SHIFT=%d" % spec.window_shift,
                         "-o", ref, os.path.join(HERE, "tools", "ref_check.cpp")],
                        capture_output=True, text=True)
     if r.returncode:

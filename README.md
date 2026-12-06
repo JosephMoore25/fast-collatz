@@ -32,6 +32,19 @@ are written to stdout, and `verify_cutoffs.py` checks them with exact integers.
 While it runs, the program replays sample batches on the CPU and exits with
 code 1 if the GPU ever disagrees.
 
+With `-DARU_CERTIFY=1` a run also writes a certificate, which independent
+checkers verify: `cuda/tools/cert_check.cpp` on the CPU and
+`cuda/tools/cert_gpu.cuh` on the GPU (`COLLATZ_CERT_GPU=1`). See
+[`cuda/CERTIFY.md`](cuda/CERTIFY.md).
+
+Windows above 2^86 (up to 2^118, set with `COLLATZ_START`) need `-DARU_WIDE=1`.
+Step 3 then runs in 192 bits, and the cutoff may go up to `-DARU_CUTOFF_BITS=187`.
+At that cutoff only a few hundred starts below 2^100 are cut off in all.
+`cuda/tools/replay_cutoffs.py` settles them with exact integers (`verify_cutoffs.py`
+stops at 72 bits). Certificates work there too, with the checkers built with
+`-DCERT_WIDE=1`. In `hero_run.py` set `build.wide = 1`. See
+[`cuda/CERTIFICATES_AND_STORAGE.md`](cuda/CERTIFICATES_AND_STORAGE.md), section 11.
+
 ## How it works
 
 The CPU fixes the low bits of n one at a time and drops every branch that a

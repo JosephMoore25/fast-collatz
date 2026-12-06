@@ -1,0 +1,13 @@
+885 results, 3009 s solver time
+  mc_pair      PROVED          (expected PROVED): 126
+  mc_pair      COUNTEREXAMPLE  (expected COUNTEREXAMPLE): 2
+  mc_jump      PROVED          (expected PROVED): 263
+  mc_jump      COUNTEREXAMPLE  (expected COUNTEREXAMPLE): 10
+  mc_jump      INFO            (expected INFO): 1
+  mc_misc      PROVED          (expected PROVED): 341
+  mc_misc      COUNTEREXAMPLE  (expected COUNTEREXAMPLE): 12
+  mc_bounds    PROVED          (expected PROVED): 7
+  mc_checker   PROVED          (expected PROVED): 37
+  mc_checker   COUNTEREXAMPLE  (expected COUNTEREXAMPLE): 2
+  mc_checker   TIMEOUT         (expected PROVED): 2
+  mc_lemmas    PROVED          (expected PROVED): 82

@@ -9,8 +9,10 @@
 //   R maxbits=<N> rules=<rules> threads=<T> setup=<seconds>     once, when ready
 //   P <prefixes>                       cumulative prefixes retired, every ~2 s
 //   D <id> <hash> <prefixes> <cutoffs> <seconds>
-//     then <cutoffs> x 12 bytes: each cutoff start as little-endian u32 lo, mid, hi,
-//     sorted. hash is 8 hex digits; prefixes counts the unit's depth-(N-10) prefixes
+//     then <cutoffs> x 12 bytes: each cutoff start as little-endian u32 lo, mid, hi
+//     (ARU_WIDE: x 16 bytes, lo, mid, hi, top; the rules in the R line carry -WIDE, before any -S),
+//     sorted. hash is 16 hex digits (the 64-bit hash; its low 8 digits are the original
+//     32-bit hash, which journals from older builds hold); prefixes counts the unit's depth-(N-10) prefixes
 //     (GPU and CPU), which the scheduler checks against its plan.
 //
 // The XOR of the unit hashes equals the hash of one run over all the units' cases,
@@ -34,7 +36,7 @@ struct StreamUnit {
     size_t tasks = 0;    // subtrees the unit was split into
     size_t credited = 0; // of which run and credited by their worker
     u64 open_batches = 0;
-    u32 hash = 0;
+    Hash hash = 0;
     u64 prefixes = 0;
     u64 spot_seq = 0;    // spot checks queued by the time of its last batch
     std::vector<u32> cutoffs;
@@ -63,7 +65,7 @@ static void stream_batch_opened(StreamUnit* unit) {
     ++unit->open_batches;
 }
 
-static void stream_batch_retired(StreamUnit* unit, u32 hash, u64 prefixes, const std::vector<u32>& cutoffs,
+static void stream_batch_retired(StreamUnit* unit, Hash hash, u64 prefixes, const std::vector<u32>& cutoffs,
                                  u64 queued_checks) {
     std::lock_guard<std::mutex> lock(STREAM.mutex);
     unit->hash ^= hash;
@@ -82,7 +84,10 @@ static std::string stream_rules() {
 #if ARU_WINDOW_SHIFT
     rules += "-W" + std::to_string(ARU_WINDOW_SHIFT);
 #endif
-    if (START != 0) rules += "-S" + u128_hex(START); // the window start (COLLATZ_START)
+    if (ARU_WIDE) rules += "-WIDE"; // cutoff records are 16 bytes
+    // The window start (COLLATZ_START) last: hero_run.py's split_rules takes everything
+    // after "-S" as the start.
+    if (START != 0) rules += "-S" + u128_hex(START);
     return rules;
 }
 
@@ -93,6 +98,15 @@ static int run_stream(u32* d_flat, u32* d_mod9, u32 nthreads, double setup_secon
     std::mutex out_mutex;
 
     auto emit = [&](const StreamUnit& u) {
+#if ARU_WIDE
+        std::vector<std::array<u32, 4>> starts(u.cutoffs.size() / 4);
+        for (size_t i = 0; i < starts.size(); ++i) {
+            starts[i] = {u.cutoffs[4 * i], u.cutoffs[4 * i + 1], u.cutoffs[4 * i + 2], u.cutoffs[4 * i + 3]};
+        }
+        std::sort(starts.begin(), starts.end(), [](const auto& a, const auto& b) {
+            return std::tie(a[3], a[2], a[1], a[0]) < std::tie(b[3], b[2], b[1], b[0]);
+        });
+#else
         std::vector<std::array<u32, 3>> starts(u.cutoffs.size() / 3);
         for (size_t i = 0; i < starts.size(); ++i) {
             starts[i] = {u.cutoffs[3 * i], u.cutoffs[3 * i + 1], u.cutoffs[3 * i + 2]};
@@ -100,13 +114,13 @@ static int run_stream(u32* d_flat, u32* d_mod9, u32 nthreads, double setup_secon
         std::sort(starts.begin(), starts.end(), [](const auto& a, const auto& b) {
             return std::tie(a[2], a[1], a[0]) < std::tie(b[2], b[1], b[0]);
         });
+#endif
         const double seconds = std::chrono::duration<double>(Clock::now() - u.start).count();
         std::lock_guard<std::mutex> lock(out_mutex);
-        fprintf(stdout, "D %" PRIu64 " %08X %" PRIu64 " %zu %.3f\n", u.id, u.hash, u.prefixes,
+        fprintf(stdout, "D %" PRIu64 " %016llX %" PRIu64 " %zu %.3f\n", u.id, (unsigned long long)u.hash, u.prefixes,
                 starts.size(), seconds);
         for (const auto& s : starts) {
-            const u32 words[3] = {s[0], s[1], s[2]};
-            fwrite(words, sizeof(u32), 3, stdout); // little-endian on every CUDA host
+            fwrite(s.data(), sizeof(u32), s.size(), stdout); // little-endian on every CUDA host
         }
         fflush(stdout);
     };
