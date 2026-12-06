@@ -25,8 +25,29 @@ Open `http://127.0.0.1:8080/docs` for Swagger UI or fetch `/openapi.yaml` for
 the generated OpenAPI specification. Huma generates both from the typed routes
 registered on Go’s standard HTTP router. The Swagger UI page loads its assets from unpkg.
 
-Use `-addr` to change the listen address. Apply OAuth middleware to a
-protected handler or Huma operation group to keep the health endpoint public.
+Pass `-config server/config.example.yaml` to use the example, which listens on
+`localhost:5000`. Configuration precedence is built-in defaults, then YAML,
+then environment variables, then `-addr` for the listen address. Without a
+file, the server defaults to `127.0.0.1:8080`.
+
+| YAML field | Environment variable |
+| --- | --- |
+| `server.host`, `server.port` | `SERVER_HOST`, `SERVER_PORT` |
+| `server.{read_header,read,write,idle,shutdown}_timeout` | Corresponding `SERVER_…_TIMEOUT`, for example `SERVER_READ_TIMEOUT=15s` |
+| `database.url` | `DB_URL` |
+| `database.pool.max` | `DB_POOL_MAX` |
+
+Set `DB_URL` to enable PostgreSQL. The server opens the pool and checks the
+connection before accepting HTTP requests. It runs without a database when
+the URL is empty. Prefer supplying credentials through the environment.
+For an existing PostgreSQL database, an operator can initialize the empty
+`collatz` schema with `psql "$DB_URL" -v ON_ERROR_STOP=1 -f server/db/init.sql`.
+
+Server CI builds the Go code, runs unit tests, and lints `server/db/*.sql`
+with Squawk on pull requests and pushes to `main`. Run the Go checks from
+`server/` with `go build ./...` and `go test ./...`. A future integration job
+can start PostgreSQL, apply the schema, and exercise the HTTP API through a
+worker.
 
 ## Standalone CUDA quick start
 
